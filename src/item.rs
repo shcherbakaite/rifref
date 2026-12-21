@@ -48,7 +48,6 @@ pub struct StrokeData {
     pub width: f32,
 }
 
-/// A text note: a coloured card with wrapped text.
 #[derive(Clone)]
 /// An arbitrary file attached to the board, stored with it byte for byte.
 pub struct FileAsset {
@@ -70,9 +69,8 @@ impl FileAsset {
 /// Local size of a new note and of a file card, in board pixels.
 pub const NOTE_SIZE: Vec2 = vec2(260.0, 180.0);
 pub const FILE_CARD_SIZE: Vec2 = vec2(300.0, 84.0);
-/// Text size and margin on notes, in local board pixels.
+/// Text size on text with a background, in local board pixels.
 pub const NOTE_FONT: f32 = 16.0;
-pub const NOTE_PAD: f32 = 14.0;
 
 /// A human-readable byte count: `512 B`, `14.2 KB`, `3.1 MB`.
 pub fn format_bytes(n: usize) -> String {

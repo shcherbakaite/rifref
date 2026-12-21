@@ -769,35 +769,6 @@ impl Fonts {
             .unwrap_or(0.0)
     }
 
-    /// `text` broken into lines no wider than `max_len`: at its line breaks, between words,
-    /// and inside words too long for a line.
-    fn wrap(&self, text: &str, size: f32, max_len: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        for para in text.lines() {
-            let mut line = String::new();
-            for word in para.split(' ') {
-                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-                if self.width(&candidate, size) <= max_len {
-                    line = candidate;
-                    continue;
-                }
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                // Break a word that doesn't fit on a line of its own.
-                for c in word.chars() {
-                    line.push(c);
-                    if self.width(&line, size) > max_len && line.chars().count() > 1 {
-                        line.pop();
-                        lines.push(std::mem::replace(&mut line, c.to_string()));
-                    }
-                }
-            }
-            lines.push(line);
-        }
-        lines
-    }
-
     /// One line of text whose top-left corner is `origin`, in a box `line_h` tall, running
     /// along `along` with its "up" being `up`; shortened with an ellipsis to fit `max_len`.
     #[allow(clippy::too_many_arguments)]
@@ -1055,9 +1026,6 @@ mod tests {
         let asset = crate::item::FileAsset { name: "evidence.xlsx".into(), bytes: Arc::new(vec![0; 2048]) };
         let file = Item::new(2, Content::File(Arc::new(asset)), pos2(150.0, 250.0), crate::item::FILE_CARD_SIZE);
         let board = Board { items: vec![note, file], links: vec![], groups: vec![], background: Color32::BLACK };
-        let fonts = Fonts::load();
-        let lines = fonts.wrap("A fairly long note that has to wrap onto several lines\nx", 16.0, 232.0);
-        assert!(lines.len() >= 3 && lines.iter().all(|l| fonts.width(l, 16.0) <= 232.0), "{lines:?}");
         let pdf = render(&board, &[Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 300.0))], &Options::default());
         let (tx, rx) = std::sync::mpsc::channel();
         crate::pdf::import("t.pdf".into(), Arc::new(pdf), vec![0], 96, Pos2::ZERO, 4096, tx, ctx);

@@ -30,6 +30,8 @@ use crate::smooth;
 #[cfg(target_arch = "wasm32")]
 #[path = "app_web.rs"]
 mod web_ui;
+#[path = "app_panels.rs"]
+mod panels;
 
 
 /// A board to open: a file on the desktop, a file or Google Drive board on the web.
@@ -455,6 +457,8 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     always_on_top: bool,
     show_toolbar: bool,
+    /// The properties panel for the selection (on the right).
+    show_properties: bool,
     show_help: bool,
     status: Option<(String, f64)>,
 
@@ -531,6 +535,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             always_on_top: false,
             show_toolbar: true,
+            show_properties: true,
             show_help: false,
             status: None,
             pdf_dialogs: VecDeque::new(),
@@ -2565,10 +2570,6 @@ impl App {
         }
     }
 
-    fn has_selected_image(&self) -> bool {
-        self.selected().any(|it| !it.is_stroke())
-    }
-
     /// Set the label colour of the selected images (`None`: default).
     fn set_tag(&mut self, tag: Option<Color32>) {
         let ids: Vec<u64> = self.selected().filter(|it| !it.is_stroke()).map(|it| it.id).collect();
@@ -4154,6 +4155,8 @@ impl App {
         });
         let space = space && !ctx.wants_keyboard_input();
 
+        // The wheel over a panel scrolls the panel, not the board.
+        let over_panel = hover.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != Order::Background));
         // Alt+scroll over a model moves its camera closer or further.
         let model_under = hover
             .filter(|_| mods.alt && self.tool == Tool::Select && !self.export_mode)
@@ -4166,7 +4169,7 @@ impl App {
                     self.touch();
                 }
             }
-        } else if resp.hovered() {
+        } else if resp.hovered() && !over_panel {
             let factor = if zoom_delta != 1.0 {
                 zoom_delta
             } else {
@@ -4961,65 +4964,8 @@ impl App {
             let at = self.cursor_world(ctx);
             self.add_text_on_background(at);
         }
-        if let Some(f) = self.single_selected_file() {
+        if has_sel {
             ui.separator();
-            let open_label = if self.selected().any(Item::is_model) { "Open STL file\tEnter" } else { "Open attachment\tEnter" };
-            if ui
-                .button(open_label)
-                .on_hover_text(format!("{} · {}", f.name, format_bytes(f.bytes.len())))
-                .clicked()
-            {
-                ui.close();
-                self.open_attachment(ctx, &f);
-            }
-            if ui.button("Save attachment as…").clicked() {
-                ui.close();
-                self.save_attachment(ctx, &f);
-            }
-        }
-        match self.single_selected_picture() {
-            Some(Ok(p)) => {
-                ui.separator();
-                if ui
-                    .button("Save picture as…")
-                    .on_hover_text(format!("The original file · {}", format_bytes(p.bytes.len())))
-                    .clicked()
-                {
-                    ui.close();
-                    self.save_attachment(ctx, &p);
-                }
-            }
-            Some(Err(())) => {
-                ui.separator();
-                ui.add_enabled(false, egui::Button::new("Save picture as… (loading)"));
-            }
-            None => {}
-        }
-        if self.selected().any(Item::is_model) {
-            ui.menu_button("3D view", |ui| self.model_view_menu(ui));
-        }
-        if self.selected().any(Item::is_text) {
-            ui.menu_button("Background", |ui| {
-                let current = self.selected().find_map(|it| match &it.content {
-                    Content::Text(t) => Some(t.bg),
-                    _ => None,
-                });
-                if ui.radio(current == Some(None), "None").clicked() {
-                    self.set_text_bg(None);
-                    ui.close();
-                }
-                ui.horizontal(|ui| {
-                    for c in NOTE_COLORS {
-                        if swatch(ui, c, current == Some(Some(c))).clicked() {
-                            self.set_text_bg(Some(c));
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        }
-        ui.separator();
-        ui.add_enabled_ui(has_sel, |ui| {
             if ui.button("Copy\tCtrl+C").clicked() {
                 self.copy(ctx);
                 ui.close();
@@ -5032,120 +4978,12 @@ impl App {
                 self.delete_selected();
                 ui.close();
             }
-            if self.cropping.is_some() {
-                if ui.button("Finish crop\tEnter").clicked() {
-                    self.finish_crop();
-                    ui.close();
-                }
-            } else if ui
-                .add_enabled(
-                    self.single_selected_image().is_some(),
-                    egui::Button::new("Crop\tC"),
-                )
-                .clicked()
-            {
-                self.start_crop(ctx);
+            if !self.show_properties && ui.button("Show properties panel").clicked() {
+                self.show_properties = true;
                 ui.close();
             }
-            if ui
-                .add_enabled(
-                    self.single_selected_card().is_some(),
-                    egui::Button::new("Title…\tT"),
-                )
-                .clicked()
-            {
-                self.title_selected(ctx);
-                ui.close();
-            }
-            ui.add_enabled_ui(self.has_selected_image(), |ui| {
-                ui.menu_button("Label colour", |ui| {
-                    ui.horizontal(|ui| {
-                        for c in TAG_COLORS {
-                            let on = self.selected().all(|it| it.is_stroke() || it.tag == Some(c));
-                            if swatch(ui, c, on).clicked() {
-                                self.set_tag(Some(c));
-                                ui.close();
-                            }
-                        }
-                    });
-                    if ui.button("No label").clicked() {
-                        self.set_tag(None);
-                        ui.close();
-                    }
-                });
-            });
-            let can_group = self.selected().nth(1).is_some();
-            if ui.add_enabled(can_group, egui::Button::new("Group\tCtrl+G")).clicked() {
-                self.group_selected(ctx);
-                ui.close();
-            }
-            if self.selected().any(|it| it.group.is_some()) {
-                if ui.button("Ungroup\tCtrl+Shift+G").clicked() {
-                    self.ungroup_selected();
-                    ui.close();
-                }
-                if ui.button("Remove from group").clicked() {
-                    self.leave_groups();
-                    ui.close();
-                }
-                if ui.button("Fit group border").clicked() {
-                    self.fit_group_borders();
-                    ui.close();
-                }
-            }
-            if self.any_link_selected() {
-                ui.separator();
-                if ui.button("Reverse link direction").clicked() {
-                    self.reverse_links();
-                    ui.close();
-                }
-                let mut arrow = self.links.iter().filter(|l| l.selected).all(|l| l.arrow);
-                if ui.checkbox(&mut arrow, "Arrowhead").clicked() {
-                    self.set_link_arrows(arrow);
-                }
-                ui.separator();
-            }
-            ui.menu_button("Transform", |ui| {
-                if ui.button("Rotate 90° right\tR").clicked() {
-                    self.rotate_quarter(true);
-                    ui.close();
-                }
-                if ui.button("Rotate 90° left\tShift+R").clicked() {
-                    self.rotate_quarter(false);
-                    ui.close();
-                }
-                if ui.button("Flip horizontal\tH").clicked() {
-                    self.flip(true);
-                    ui.close();
-                }
-                if ui.button("Flip vertical\tShift+H").clicked() {
-                    self.flip(false);
-                    ui.close();
-                }
-                if ui.button("Reset crop").clicked() {
-                    self.reset_crop();
-                    ui.close();
-                }
-                if ui.button("Reset transform\tCtrl+T").clicked() {
-                    self.reset_transform();
-                    ui.close();
-                }
-                if ui.button("Normalize sizes").clicked() {
-                    self.normalize();
-                    ui.close();
-                }
-            });
-            ui.menu_button("Order", |ui| {
-                if ui.button("Bring to front\tPgUp").clicked() {
-                    self.reorder(true);
-                    ui.close();
-                }
-                if ui.button("Send to back\tPgDn").clicked() {
-                    self.reorder(false);
-                    ui.close();
-                }
-            });
-        });
+        }
+        ui.separator();
         if ui.button("Arrange\tCtrl+P").clicked() {
             self.arrange();
             ui.close();
@@ -5171,7 +5009,8 @@ impl App {
             }
             ui.separator();
             ui.checkbox(&mut self.grid, "Dot grid\tG");
-            ui.checkbox(&mut self.show_toolbar, "Toolbar\tTab");
+            ui.checkbox(&mut self.show_toolbar, "Toolbars and panels\tTab");
+            ui.checkbox(&mut self.show_properties, "Properties panel");
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let mut on_top = self.always_on_top;
@@ -6076,6 +5915,8 @@ impl eframe::App for App {
         if self.show_toolbar {
             self.toolbar(ctx);
         }
+        self.context_toolbar(ctx);
+        self.properties_panel(ctx);
         self.pdf_dialog(ctx);
         if self.export_mode {
             self.export_panel(ctx);
