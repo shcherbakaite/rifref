@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -13,12 +15,23 @@ use eframe::egui::{
 
 use crate::item::{
     polyline_distance, rotate, segment_distance, stroke_geometry, Content,
-    Frame as SelFrame, ImageAsset, Item, Link, StrokeData, TitleBar, FULL_CROP,
+    Frame as SelFrame, Group, ImageAsset, Item, Link, StrokeData, TitleBar, FULL_CROP,
 };
+use crate::export;
 use crate::loader::{self, Decoded, Layout, LoadMsg};
 use crate::pdf;
-use crate::scene::{self, SavedItem, SavedKind, SavedLink, SceneFile};
+use crate::scene::{self, Location, SavedGroup, SavedItem, SavedKind, SavedLink, SceneFile};
 use crate::smooth;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "app_web.rs"]
+mod web_ui;
+
+/// A board to open: a file on the desktop, a file or Google Drive board on the web.
+#[cfg(not(target_arch = "wasm32"))]
+type OpenReq = PathBuf;
+#[cfg(target_arch = "wasm32")]
+use web_ui::OpenReq;
 
 const HANDLE_PX: f32 = 9.0;
 const ROTATE_PX: f32 = 28.0;
@@ -35,7 +48,7 @@ const MIN_DOT_SPACING_PX: f32 = 14.0;
 /// Smallest crop, in source pixels.
 const MIN_CROP_PX: f32 = 4.0;
 const ACCENT: Color32 = Color32::from_rgb(80, 160, 255);
-/// eframe storage key holding the path of the board that was open on exit.
+/// eframe storage key holding where the board that was open on exit lives.
 const LAST_BOARD_KEY: &str = "last_board";
 const ROTATE_SNAP: f32 = std::f32::consts::PI / 12.0; // 15°
 
@@ -52,7 +65,7 @@ const INK_COLORS: [Color32; 9] = [
 ];
 
 /// Title bar / label colours, muted so white text stays readable.
-const TAG_COLORS: [Color32; 8] = [
+pub(crate) const TAG_COLORS: [Color32; 8] = [
     Color32::from_rgb(72, 72, 76),
     Color32::from_rgb(196, 64, 64),
     Color32::from_rgb(222, 132, 52),
@@ -63,10 +76,15 @@ const TAG_COLORS: [Color32; 8] = [
     Color32::from_rgb(120, 86, 196),
 ];
 /// Link line width and arrowhead length, in screen pixels.
-const LINK_PX: f32 = 2.0;
-const ARROW_PX: f32 = 11.0;
+pub(crate) const LINK_PX: f32 = 2.0;
+pub(crate) const ARROW_PX: f32 = 11.0;
 /// Pin head radius, in screen pixels.
-const PIN_PX: f32 = 6.0;
+pub(crate) const PIN_PX: f32 = 6.0;
+/// Group border width, grab distance, and the room a new group leaves around its items, in
+/// screen pixels.
+pub(crate) const GROUP_PX: f32 = 1.5;
+const GROUP_GRAB_PX: f32 = 6.0;
+const GROUP_PAD_PX: f32 = 16.0;
 
 const BACKGROUNDS: [(&str, Color32); 4] = [
     ("Dark", Color32::from_rgb(34, 34, 36)),
@@ -117,18 +135,20 @@ enum Drag {
     Pan {
         last: Pos2,
     },
-    /// `orig`: (index, center) of each moved item; `anchor` is the point that lands on the grid
+    /// `orig`: (index, center, group) of each moved item; `anchor` is the point that lands on the grid
     /// when snapping (see `snap_anchor`).
     Move {
         start: Pos2,
         anchor: Pos2,
-        orig: Vec<(usize, Pos2)>,
+        orig: Vec<(usize, Pos2, Option<u64>)>,
+        groups: GroupsAtStart,
     },
     /// `orig`: (index, center, scale)
     Scale {
         anchor: Pos2,
         start: Pos2,
         orig: Vec<(usize, Pos2, f32)>,
+        groups: GroupsAtStart,
     },
     /// `orig`: (index, center, rotation)
     Rotate {
@@ -136,6 +156,7 @@ enum Drag {
         a0: f32,
         base_rot: f32,
         orig: Vec<(usize, Pos2, f32)>,
+        groups: GroupsAtStart,
     },
     Rubber {
         start: Pos2,
@@ -164,12 +185,52 @@ enum Drag {
         to_end: bool,
         at: Pos2,
     },
+    /// Dragging out a PDF export region (world).
+    Region {
+        start: Pos2,
+        at: Pos2,
+    },
+    /// Moving or resizing page `index` of the active export set; `orig` is its rect when the
+    /// drag started and `start` the pointer then (world).
+    RegionEdit {
+        index: usize,
+        grip: CropGrip,
+        orig: Rect,
+        start: Pos2,
+    },
 }
+
+/// Every group as it was when a drag started, and whether all of it is being dragged.
+type GroupsAtStart = Vec<(Group, bool)>;
+
+/// A named set of PDF pages (one per region, in order) with its own page options.
+#[derive(Clone, PartialEq)]
+struct ExportSet {
+    name: String,
+    /// Regions on the board (world).
+    regions: Vec<Rect>,
+    opts: export::Options,
+}
+
+impl ExportSet {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            regions: Vec::new(),
+            opts: export::Options::default(),
+        }
+    }
+}
+
+/// Grab distance (screen px) for the edges of export regions.
+const REGION_EDGE_PX: f32 = 6.0;
 
 /// Undo state: everything the user edits on the board.
 struct Snapshot {
     items: Vec<Item>,
     links: Vec<Link>,
+    groups: Vec<Group>,
+    export_sets: Vec<ExportSet>,
 }
 
 /// The label colour palette opened from a title bar's colour square.
@@ -191,12 +252,13 @@ struct TitleEdit {
 enum Pending {
     Close,
     New,
-    Open(Option<PathBuf>),
+    Open(Option<OpenReq>),
 }
 
 pub struct App {
     items: Vec<Item>,
     links: Vec<Link>,
+    groups: Vec<Group>,
     next_id: u64,
 
     pan: Vec2,
@@ -210,18 +272,23 @@ pub struct App {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 
-    path: Option<PathBuf>,
+    /// Where the board is saved (None for a new board).
+    location: Option<Location>,
     dirty: bool,
     pending: Option<Pending>,
     allow_close: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     last_title: String,
 
     tx: Sender<LoadMsg>,
     rx: Receiver<LoadMsg>,
     loading: usize,
 
+    #[cfg(not(target_arch = "wasm32"))]
     clipboard: Option<arboard::Clipboard>,
     paste_via_event: bool,
+    #[cfg(target_arch = "wasm32")]
+    web: web_ui::WebState,
 
     pen_color: Color32,
     /// Pen width in board pixels: strokes keep their size relative to the board at any zoom.
@@ -241,6 +308,7 @@ pub struct App {
     grid: bool,
     /// Grid spacing in board pixels.
     grid_size: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     always_on_top: bool,
     show_toolbar: bool,
     show_help: bool,
@@ -248,18 +316,36 @@ pub struct App {
 
     pdf_dialogs: VecDeque<pdf::ImportDialog>,
     pdf_dpi: u32,
+
+    /// Picking regions to export: dragging on the board adds a page.
+    export_mode: bool,
+    /// Sets of pages to export; never empty. Saved with the board.
+    export_sets: Vec<ExportSet>,
+    /// The set being shown and edited.
+    export_set: usize,
+    /// The selected page of the active set.
+    export_sel: Option<usize>,
+    /// An undo step already covers the export panel edit in progress (a drag or typing).
+    export_undo_open: bool,
+    /// Exports still being written.
+    exporting: usize,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, startup: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup: Option<std::path::PathBuf>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // Browsers report their light/dark preference; the board is always dark.
+        #[cfg(target_arch = "wasm32")]
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         // Ctrl +/-/0 should drive the canvas, not the UI scale.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let (tx, rx) = channel();
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut app = Self {
             items: Vec::new(),
             links: Vec::new(),
+            groups: Vec::new(),
             next_id: 1,
             pan: Vec2::ZERO,
             zoom: 1.0,
@@ -269,16 +355,20 @@ impl App {
             drag: Drag::None,
             undo: Vec::new(),
             redo: Vec::new(),
-            path: None,
+            location: None,
             dirty: false,
             pending: None,
             allow_close: false,
+            #[cfg(not(target_arch = "wasm32"))]
             last_title: String::new(),
             tx,
             rx,
             loading: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             clipboard: arboard::Clipboard::new().ok(),
             paste_via_event: false,
+            #[cfg(target_arch = "wasm32")]
+            web: web_ui::WebState::new(cc),
             pen_color: INK_COLORS[0],
             pen_width: 4.0,
             smoothing: 0.5,
@@ -290,20 +380,32 @@ impl App {
             background: BACKGROUNDS[0].1,
             grid: false,
             grid_size: DEFAULT_GRID,
+            #[cfg(not(target_arch = "wasm32"))]
             always_on_top: false,
             show_toolbar: true,
             show_help: false,
             status: None,
             pdf_dialogs: VecDeque::new(),
             pdf_dpi: 150,
+            export_mode: false,
+            export_sets: vec![ExportSet::new("Pages")],
+            export_set: 0,
+            export_sel: None,
+            export_undo_open: false,
+            exporting: 0,
         };
+        // On the web the last Drive board is offered instead (opening it may need a sign-in).
+        #[cfg(target_arch = "wasm32")]
+        let _ = startup;
         // Without a file argument, reopen whatever board was open last time.
+        #[cfg(not(target_arch = "wasm32"))]
         let startup = startup.or_else(|| {
             cc.storage
                 .and_then(|s| s.get_string(LAST_BOARD_KEY))
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = startup {
             if is_scene_path(&path) {
                 app.start_scene_load(&cc.egui_ctx, path);
@@ -381,6 +483,9 @@ impl App {
         for l in &mut self.links {
             l.selected = false;
         }
+        for g in &mut self.groups {
+            g.selected = false;
+        }
     }
 
     fn any_link_selected(&self) -> bool {
@@ -448,18 +553,157 @@ impl App {
         self.links.retain(|l| ids.contains(&l.from) && ids.contains(&l.to));
     }
 
+    /// Bounds of the items (or the selected ones) and of the groups shown (or selected) whole.
     fn union_aabb(&self, selected_only: bool) -> Option<Rect> {
+        let whole = self.whole_groups();
+        let groups = self
+            .groups
+            .iter()
+            .filter(|g| !selected_only || whole.contains(&g.id))
+            .map(|g| g.rect);
         self.items
             .iter()
             .filter(|i| !selected_only || i.selected)
             .map(Item::world_aabb)
+            .chain(groups)
             .reduce(|a, b| a.union(b))
+    }
+
+    // ---------------------------------------------------------------- groups
+
+    /// Groups that are selected as a whole, so they move, scale and copy with their border.
+    /// A lone selected item isn't its whole group (it moves within the border) unless the group
+    /// was picked by its border.
+    fn whole_groups(&self) -> HashSet<u64> {
+        let several = self.selected().nth(1).is_some();
+        let partial: HashSet<u64> =
+            self.items.iter().filter(|it| !it.selected).filter_map(|it| it.group).collect();
+        self.groups
+            .iter()
+            .filter(|g| (several || g.selected) && !partial.contains(&g.id))
+            .filter(|g| self.items.iter().any(|it| it.group == Some(g.id)))
+            .map(|g| g.id)
+            .collect()
+    }
+
+    fn groups_at_start(&self) -> GroupsAtStart {
+        let whole = self.whole_groups();
+        self.groups.iter().map(|g| (g.clone(), whole.contains(&g.id))).collect()
+    }
+
+    /// Drop empty groups and grow borders that their items stick out of.
+    fn tidy_groups(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        let mut bounds: HashMap<u64, Rect> = HashMap::new();
+        for it in &self.items {
+            if let Some(g) = it.group {
+                let r = it.world_aabb();
+                bounds.entry(g).and_modify(|b| *b = b.union(r)).or_insert(r);
+            }
+        }
+        self.groups.retain_mut(|g| match bounds.get(&g.id) {
+            Some(b) => {
+                g.grow(*b);
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Shrink the borders of `ids` to their items (or drop them if they have none).
+    fn refit_groups(&mut self, ids: &HashSet<u64>) {
+        for g in self.groups.iter_mut().filter(|g| ids.contains(&g.id)) {
+            g.rect = Rect::NOTHING;
+        }
+        self.tidy_groups();
+    }
+
+    /// Topmost group whose border passes under `w`, unless an item covers it there.
+    fn hit_group(&self, w: Pos2) -> Option<usize> {
+        let tol = GROUP_GRAB_PX / self.zoom;
+        let i = self.groups.iter().rposition(|g| g.hit_border(w, tol))?;
+        self.hit_item(w).is_none().then_some(i)
+    }
+
+    fn set_group_selected(&mut self, idx: usize, selected: bool) {
+        let g = &mut self.groups[idx];
+        g.selected = selected;
+        let id = Some(g.id);
+        for it in self.items.iter_mut().filter(|it| it.group == id) {
+            it.selected = selected;
+        }
+    }
+
+    /// Groups that have a selected item.
+    fn touched_groups(&self) -> HashSet<u64> {
+        self.selected().filter_map(|it| it.group).collect()
+    }
+
+    /// Put the selected items in one new group. Groups selected whole merge into it, border
+    /// included; items of other groups leave them.
+    fn group_selected(&mut self, ctx: &egui::Context) {
+        self.finish_crop();
+        if self.selected().nth(1).is_none() {
+            self.set_status(ctx, "Select two or more items to group");
+            return;
+        }
+        let whole = self.whole_groups();
+        let touched = self.touched_groups();
+        if touched.len() == 1 && whole == touched && self.selected().all(|it| it.group.is_some()) {
+            self.set_status(ctx, "These items are already a group");
+            return;
+        }
+        self.push_undo();
+        let merged = self.groups.iter().filter(|g| whole.contains(&g.id));
+        let rect = merged.map(|g| g.rect).fold(Rect::NOTHING, |a, b| a.union(b));
+        let id = self.alloc_id();
+        for it in self.items.iter_mut().filter(|it| it.selected) {
+            it.group = Some(id);
+        }
+        self.groups.push(Group { id, rect, pad: GROUP_PAD_PX / self.zoom, selected: true });
+        self.refit_groups(&touched);
+    }
+
+    /// Dissolve every group that has a selected item.
+    fn ungroup_selected(&mut self) {
+        let touched = self.touched_groups();
+        if touched.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for it in self.items.iter_mut().filter(|it| it.group.is_some_and(|g| touched.contains(&g))) {
+            it.group = None;
+        }
+        self.tidy_groups();
+    }
+
+    /// Take just the selected items out of their groups.
+    fn leave_groups(&mut self) {
+        let touched = self.touched_groups();
+        if touched.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for it in self.items.iter_mut().filter(|it| it.selected) {
+            it.group = None;
+        }
+        self.refit_groups(&touched);
+    }
+
+    fn fit_group_borders(&mut self) {
+        let touched = self.touched_groups();
+        if !touched.is_empty() {
+            self.push_undo();
+            self.refit_groups(&touched);
+        }
     }
 
     fn selection_frame(&self) -> Option<SelFrame> {
         let mut sel = self.selected();
         let first = sel.next()?;
-        if sel.next().is_none() {
+        if sel.next().is_none() && self.whole_groups().is_empty() {
             return Some(SelFrame {
                 center: first.center,
                 half: first.half(),
@@ -515,7 +759,8 @@ impl App {
                 });
             }
         }
-        if !f.contains(self.s2w(screen)) {
+        // A group's border next to a corner is for moving the group.
+        if !f.contains(self.s2w(screen)) && self.hit_group(self.s2w(screen)).is_none() {
             for c in corners.iter() {
                 if c.distance(screen) <= ROTATE_PX {
                     return Some(Handle::Rotate);
@@ -531,14 +776,25 @@ impl App {
         Snapshot {
             items: self.items.clone(),
             links: self.links.clone(),
+            groups: self.groups.clone(),
+            export_sets: self.export_sets.clone(),
         }
     }
 
     fn restore(&mut self, s: Snapshot) -> Snapshot {
-        Snapshot {
+        let cur = Snapshot {
             items: std::mem::replace(&mut self.items, s.items),
             links: std::mem::replace(&mut self.links, s.links),
+            groups: std::mem::replace(&mut self.groups, s.groups),
+            export_sets: std::mem::replace(&mut self.export_sets, s.export_sets),
+        };
+        if self.export_sets.is_empty() {
+            self.export_sets.push(ExportSet::new("Pages"));
         }
+        self.export_set = self.export_set.min(self.export_sets.len() - 1);
+        let n = self.export_sets[self.export_set].regions.len();
+        self.export_sel = self.export_sel.filter(|&i| i < n);
+        cur
     }
 
     fn push_undo(&mut self) {
@@ -580,6 +836,7 @@ impl App {
 
     // ---------------------------------------------------------------- loading
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_file_load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, at: Pos2) {
         let (pdfs, images): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| pdf::is_pdf_path(p));
         for p in pdfs {
@@ -619,6 +876,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_scene_load(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.loading += 1;
         loader::load_scene(path, Self::max_side(ctx), self.tx.clone(), ctx.clone());
@@ -639,19 +897,19 @@ impl App {
     }
 
     fn handle_msg(&mut self, ctx: &egui::Context, msg: LoadMsg) {
-        if !matches!(msg, LoadMsg::PdfThumb { .. }) {
+        if !matches!(msg, LoadMsg::PdfThumb { .. } | LoadMsg::Exported(_)) {
             self.loading = self.loading.saturating_sub(1);
         }
         match msg {
             LoadMsg::PdfOpened {
-                path,
+                name,
                 data,
                 pages,
                 at,
             } => {
                 let doc = self.alloc_id();
                 let count = pages.len();
-                let (dialog, cancel) = pdf::ImportDialog::new(doc, &path, data.clone(), pages, at);
+                let (dialog, cancel) = pdf::ImportDialog::new(doc, name, data.clone(), pages, at);
                 if count == 1 {
                     // Nothing to choose: import the only page straight away.
                     self.start_pdf_import(ctx, &dialog, vec![0], self.pdf_dpi);
@@ -683,15 +941,20 @@ impl App {
                 self.place_batch(assets, at, layout);
             }
             LoadMsg::Scene {
-                path,
+                location,
                 scene,
                 images,
-            } => self.apply_scene(ctx, path, scene, images),
+            } => self.apply_scene(ctx, location, scene, images),
+            LoadMsg::Exported(result) => {
+                self.exporting = self.exporting.saturating_sub(1);
+                self.set_status(ctx, result.unwrap_or_else(|e| e));
+            }
             LoadMsg::Error(e) => self.set_status(ctx, e),
         }
     }
 
-    /// Add new images as rows (one row, or a roughly square grid) centered on `at`.
+    /// Add new images as rows (one row, or a roughly square grid) centered on `at`. Placed in a
+    /// group, they join it.
     fn place_batch(&mut self, assets: Vec<Arc<ImageAsset>>, at: Pos2, layout: Layout) {
         let gap = 10.0;
         let cols = match layout {
@@ -719,12 +982,15 @@ impl App {
             }
             y += h + gap;
         }
+        let group = self.groups.iter().rfind(|g| g.rect.contains(at)).map(|g| g.id);
         for (asset, center, size) in new_items {
             let id = self.alloc_id();
             let mut it = Item::new(id, Content::Image(asset), center, size);
             it.selected = true;
+            it.group = group;
             self.items.push(it);
         }
+        self.tidy_groups();
     }
 
     // ----------------------------------------------------------------- scenes
@@ -732,11 +998,16 @@ impl App {
     fn clear_scene(&mut self) {
         self.cropping = None;
         self.title_edit = None;
+        self.export_mode = false;
+        self.export_sets = vec![ExportSet::new("Pages")];
+        self.export_set = 0;
+        self.export_sel = None;
         self.items.clear();
         self.links.clear();
+        self.groups.clear();
         self.undo.clear();
         self.redo.clear();
-        self.path = None;
+        self.location = None;
         self.dirty = false;
         self.zoom = 1.0;
         self.pan = self.canvas_rect.center().to_vec2();
@@ -752,6 +1023,16 @@ impl App {
         );
         let mut image_index: HashMap<*const ImageAsset, usize> = HashMap::new();
         let mut item_index: HashMap<u64, usize> = HashMap::new();
+        let group_index: HashMap<u64, usize> =
+            self.groups.iter().enumerate().map(|(i, g)| (g.id, i)).collect();
+        scene.groups = self
+            .groups
+            .iter()
+            .map(|g| SavedGroup {
+                rect: [g.rect.min.x, g.rect.min.y, g.rect.max.x, g.rect.max.y],
+                pad: g.pad,
+            })
+            .collect();
         for it in &self.items {
             let kind = match &it.content {
                 Content::Image(a) => {
@@ -781,6 +1062,7 @@ impl App {
                 title: it.title.clone(),
                 title_edge: it.title_edge,
                 tag: it.tag.map(|c| c.to_array()),
+                group: it.group.and_then(|g| group_index.get(&g).copied()),
                 kind,
             });
         }
@@ -798,13 +1080,27 @@ impl App {
                 })
             })
             .collect();
+        // A single empty, untouched set is the default: leave it out of the file.
+        let default_only = self.export_sets.len() == 1 && self.export_sets[0] == ExportSet::new("Pages");
+        if !default_only {
+            scene.export_sets = self
+                .export_sets
+                .iter()
+                .map(|set| scene::SavedExportSet {
+                    name: set.name.clone(),
+                    regions: set.regions.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect(),
+                    options: set.opts.clone(),
+                })
+                .collect();
+            scene.export_set = self.export_set;
+        }
         scene
     }
 
     fn apply_scene(
         &mut self,
         ctx: &egui::Context,
-        path: PathBuf,
+        location: Location,
         scene: SceneFile,
         images: Vec<Option<Decoded>>,
     ) {
@@ -813,6 +1109,18 @@ impl App {
             .into_iter()
             .map(|d| d.map(|d| self.make_asset(ctx, d)))
             .collect();
+        for g in &scene.groups {
+            let id = self.alloc_id();
+            let [x0, y0, x1, y1] = g.rect;
+            let rect = Rect::from_two_pos(pos2(x0, y0), pos2(x1, y1));
+            self.groups.push(Group {
+                id,
+                // A broken border is rebuilt around its items.
+                rect: if rect.is_finite() { rect } else { Rect::NOTHING },
+                pad: if g.pad.is_finite() { g.pad.max(0.0) } else { 0.0 },
+                selected: false,
+            });
+        }
         let mut missing = 0;
         // Items this version no longer supports (e.g. text notes from older boards).
         let mut skipped = 0;
@@ -865,9 +1173,11 @@ impl App {
             it.title = s.title;
             it.title_edge = s.title_edge % 4;
             it.tag = s.tag.map(color);
+            it.group = s.group.and_then(|g| self.groups.get(g)).map(|g| g.id);
             *ids.last_mut().unwrap() = Some(id);
             self.items.push(it);
         }
+        self.tidy_groups();
         let id_at = |i: usize| ids.get(i).copied().flatten();
         let items = &self.items;
         // Older boards have no pin positions: pin to the item's center.
@@ -894,6 +1204,24 @@ impl App {
                 })
             })
             .collect();
+        let sets: Vec<ExportSet> = scene
+            .export_sets
+            .into_iter()
+            .map(|s| ExportSet {
+                name: s.name,
+                regions: s
+                    .regions
+                    .into_iter()
+                    .map(|[x0, y0, x1, y1]| Rect::from_two_pos(pos2(x0, y0), pos2(x1, y1)))
+                    .filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0)
+                    .collect(),
+                opts: s.options,
+            })
+            .collect();
+        if !sets.is_empty() {
+            self.export_set = scene.export_set.min(sets.len() - 1);
+            self.export_sets = sets;
+        }
         self.background = color(scene.background);
         self.grid = scene.grid;
         self.grid_size = scene.grid_size.unwrap_or(DEFAULT_GRID).clamp(1.0, 2000.0);
@@ -904,8 +1232,7 @@ impl App {
             }
             None => self.fit(),
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut msg = format!("Opened {name}");
+        let mut msg = format!("Opened {}", location.file_name());
         if missing > 0 {
             msg += &format!(" · {missing} image(s) could not be decoded");
         }
@@ -913,20 +1240,25 @@ impl App {
             msg += &format!(" · {skipped} unsupported item(s) skipped (e.g. text notes)");
         }
         self.set_status(ctx, msg);
-        self.path = Some(path);
+        self.location = Some(location);
         self.dirty = false;
     }
 
     /// Returns true if the board was saved.
+    #[cfg(not(target_arch = "wasm32"))]
     fn save_board(&mut self, ctx: &egui::Context, save_as: bool) -> bool {
         self.finish_crop();
-        let path = if save_as || self.path.is_none() {
+        let current = match &self.location {
+            Some(Location::File(p)) => Some(p.clone()),
+            None => None,
+        };
+        let path = if save_as || current.is_none() {
             rfd::FileDialog::new()
                 .add_filter("RifRef board", &[scene::EXTENSION])
                 .set_file_name(format!("board.{}", scene::EXTENSION))
                 .save_file()
         } else {
-            self.path.clone()
+            current
         };
         let Some(mut path) = path else {
             return false;
@@ -938,7 +1270,7 @@ impl App {
             Ok(()) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.set_status(ctx, format!("Saved {name}"));
-                self.path = Some(path);
+                self.location = Some(Location::File(path));
                 self.dirty = false;
                 true
             }
@@ -949,6 +1281,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn import_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
@@ -977,17 +1310,21 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             Some(Pending::New) => self.clear_scene(),
-            Some(Pending::Open(path)) => {
-                let path = path.or_else(|| {
-                    rfd::FileDialog::new()
-                        .add_filter("RifRef board", &scene::OPEN_EXTENSIONS)
-                        .pick_file()
-                });
-                if let Some(p) = path {
-                    self.start_scene_load(ctx, p);
-                }
-            }
+            Some(Pending::Open(req)) => self.open_board(ctx, req),
             None => {}
+        }
+    }
+
+    /// Open the board at `path`, or ask which one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_board(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let path = path.or_else(|| {
+            rfd::FileDialog::new()
+                .add_filter("RifRef board", &scene::OPEN_EXTENSIONS)
+                .pick_file()
+        });
+        if let Some(p) = path {
+            self.start_scene_load(ctx, p);
         }
     }
 
@@ -999,6 +1336,7 @@ impl App {
             self.items.retain(|i| !i.selected);
             self.links.retain(|l| !l.selected);
             self.prune_links();
+            self.tidy_groups();
         }
     }
 
@@ -1014,6 +1352,19 @@ impl App {
         }
         self.push_undo();
         let offset = Vec2::splat(24.0 / self.zoom);
+        // Groups duplicated whole become new groups; other copies stay in the group they're in.
+        let whole = self.whole_groups();
+        let mut new_groups = HashMap::new();
+        for i in 0..self.groups.len() {
+            if whole.contains(&self.groups[i].id) {
+                let id = self.alloc_id();
+                let g = &mut self.groups[i];
+                let copy = Group { id, rect: g.rect.translate(offset), ..g.clone() };
+                g.selected = false;
+                new_groups.insert(g.id, id);
+                self.groups.push(copy);
+            }
+        }
         let mut copies = Vec::new();
         for it in &mut self.items {
             if it.selected {
@@ -1029,8 +1380,10 @@ impl App {
             let id = self.alloc_id();
             new_ids.insert(c.id, id);
             c.id = id;
+            c.group = c.group.map(|g| new_groups.get(&g).copied().unwrap_or(g));
             self.items.push(c);
         }
+        self.tidy_groups();
         // Links inside the duplicated group come along.
         let copied: Vec<Link> = self
             .links
@@ -1059,6 +1412,35 @@ impl App {
                 it.flip_y = !it.flip_y;
             }
         }
+    }
+
+    /// Turn the selection a quarter turn around its center. Groups selected whole take their
+    /// border along.
+    fn rotate_quarter(&mut self, clockwise: bool) {
+        if !matches!(self.drag, Drag::None) {
+            return;
+        }
+        self.finish_crop();
+        let Some(frame) = self.selection_frame() else {
+            return;
+        };
+        self.push_undo();
+        let pivot = frame.center;
+        let turn = |p: Pos2| {
+            let d = p - pivot;
+            pivot + if clockwise { vec2(-d.y, d.x) } else { vec2(d.y, -d.x) }
+        };
+        let angle = if clockwise { FRAC_PI_2 } else { -FRAC_PI_2 };
+        let whole = self.whole_groups();
+        for it in self.items.iter_mut().filter(|i| i.selected) {
+            it.center = turn(it.center);
+            // Kept within half a turn either way, so repeated turns don't pile up.
+            it.rotation = (it.rotation + angle + PI).rem_euclid(TAU) - PI;
+        }
+        for g in self.groups.iter_mut().filter(|g| whole.contains(&g.id)) {
+            g.rect = Rect::from_two_pos(turn(g.rect.min), turn(g.rect.max));
+        }
+        self.tidy_groups();
     }
 
     fn reset_transform(&mut self) {
@@ -1097,36 +1479,67 @@ impl App {
         }
     }
 
-    /// Shelf-pack the selection (or everything) into a compact block.
+    /// Shelf-pack the selection (or everything) into a compact block. Whole groups are packed as
+    /// one piece each; a single group on its own has its items packed inside it.
     fn arrange(&mut self) {
-        let mut idxs = self.target_indices();
-        if idxs.len() < 2 {
+        let idxs = self.target_indices();
+        let targets: HashSet<usize> = idxs.iter().copied().collect();
+        let mut whole: HashMap<u64, Rect> = self.groups.iter().map(|g| (g.id, g.rect)).collect();
+        for (i, it) in self.items.iter().enumerate() {
+            if let Some(g) = it.group.filter(|_| !targets.contains(&i)) {
+                whole.remove(&g);
+            }
+        }
+        let first = idxs.first().and_then(|&i| self.items[i].group);
+        let inside = first.filter(|g| {
+            whole.contains_key(g) && idxs.iter().all(|&i| self.items[i].group == Some(*g))
+        });
+        if let Some(g) = inside {
+            whole.remove(&g);
+        }
+        // What moves together: bounds, items and the group whose border comes along.
+        let mut pieces: Vec<(Rect, Vec<usize>, Option<u64>)> = Vec::new();
+        for i in idxs {
+            let it = &self.items[i];
+            match it.group.and_then(|g| Some((g, *whole.get(&g)?))) {
+                Some((g, r)) => match pieces.iter_mut().find(|p| p.2 == Some(g)) {
+                    Some(p) => p.1.push(i),
+                    None => pieces.push((r, vec![i], Some(g))),
+                },
+                None => pieces.push((it.world_aabb(), vec![i], None)),
+            }
+        }
+        if pieces.len() < 2 {
             return;
         }
         self.push_undo();
-        let rects: HashMap<usize, Rect> =
-            idxs.iter().map(|&i| (i, self.items[i].world_aabb())).collect();
-        let origin = rects.values().copied().reduce(|a, b| a.union(b)).unwrap().min;
+        let origin = pieces.iter().map(|p| p.0).reduce(|a, b| a.union(b)).unwrap().min;
         let gap = 8.0;
-        let area: f32 = rects
-            .values()
-            .map(|r| (r.width() + gap) * (r.height() + gap))
+        let area: f32 = pieces
+            .iter()
+            .map(|(r, ..)| (r.width() + gap) * (r.height() + gap))
             .sum();
-        let max_w = rects.values().map(|r| r.width()).fold(0.0, f32::max);
+        let max_w = pieces.iter().map(|(r, ..)| r.width()).fold(0.0, f32::max);
         let row_w = (area.sqrt() * 1.25).max(max_w);
-        idxs.sort_by(|a, b| rects[b].height().total_cmp(&rects[a].height()));
+        pieces.sort_by(|a, b| b.0.height().total_cmp(&a.0.height()));
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-        for i in idxs {
-            let r = rects[&i];
+        for (r, members, group) in pieces {
             if x > 0.0 && x + r.width() > row_w {
                 x = 0.0;
                 y += row_h + gap;
                 row_h = 0.0;
             }
-            self.items[i].center += (origin + vec2(x, y)) - r.min;
+            let d = (origin + vec2(x, y)) - r.min;
+            for i in members {
+                self.items[i].center += d;
+            }
+            if let Some(g) = self.groups.iter_mut().find(|g| Some(g.id) == group) {
+                g.rect = g.rect.translate(d);
+            }
             x += r.width() + gap;
             row_h = row_h.max(r.height());
         }
+        self.refit_groups(&inside.into_iter().collect());
     }
 
     /// Give every selected item the same height.
@@ -1337,7 +1750,278 @@ impl App {
 
     fn set_tool(&mut self, tool: Tool) {
         self.finish_crop();
+        self.export_mode = false;
         self.tool = tool;
+    }
+
+    // ------------------------------------------------------------------ export
+
+    fn toggle_export_mode(&mut self) {
+        self.finish_crop();
+        self.export_mode = !self.export_mode;
+        self.tool = Tool::Select;
+    }
+
+    fn active_set(&self) -> &ExportSet {
+        &self.export_sets[self.export_set]
+    }
+
+    fn active_set_mut(&mut self) -> &mut ExportSet {
+        &mut self.export_sets[self.export_set]
+    }
+
+    fn select_export_set(&mut self, i: usize) {
+        if i < self.export_sets.len() && i != self.export_set {
+            self.export_set = i;
+            self.export_sel = None;
+        }
+    }
+
+    /// A set name not used yet, like "Pages 2".
+    fn unused_set_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.export_sets.iter().any(|s| s.name == n);
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap()
+    }
+
+    /// Too small to be a page at the current zoom.
+    fn region_too_small(&self, r: Rect) -> bool {
+        r.width() * self.zoom < 4.0 || r.height() * self.zoom < 4.0
+    }
+
+    /// Add a page showing `r` (world) to the active set, unless it is too small to see.
+    fn add_export_region(&mut self, ctx: &egui::Context, r: Rect) {
+        if self.region_too_small(r) {
+            self.set_status(ctx, "Drag a larger region to add a page");
+        } else {
+            self.push_undo();
+            let set = self.active_set_mut();
+            set.regions.push(r);
+            self.export_sel = Some(set.regions.len() - 1);
+        }
+    }
+
+    /// Remove the selected page, or the last one when none is selected.
+    fn remove_export_region(&mut self) {
+        let n = self.active_set().regions.len();
+        let Some(i) = self.export_sel.filter(|&i| i < n).or(n.checked_sub(1)) else {
+            return;
+        };
+        self.push_undo();
+        self.active_set_mut().regions.remove(i);
+        let n = n - 1;
+        // Keep a selection so repeated Del works through the pages.
+        self.export_sel = self.export_sel.map(|_| i.min(n.saturating_sub(1))).filter(|_| n > 0);
+    }
+
+    /// Move the selected page by `d` (world).
+    fn nudge_export_region(&mut self, d: Vec2) {
+        let Some(i) = self.export_sel else {
+            return;
+        };
+        if i >= self.active_set().regions.len() {
+            return;
+        }
+        self.push_undo();
+        let r = &mut self.active_set_mut().regions[i];
+        *r = r.translate(d);
+    }
+
+    /// The page of the active set under `screen`, and which part of it: an edge or corner
+    /// (resize) or the inside (move). The selected page wins, then the topmost (last).
+    fn hit_region(&self, screen: Pos2) -> Option<(usize, CropGrip)> {
+        let regions = &self.active_set().regions;
+        let order = self
+            .export_sel
+            .filter(|&i| i < regions.len())
+            .into_iter()
+            .chain((0..regions.len()).rev().filter(|&i| Some(i) != self.export_sel));
+        let tol = REGION_EDGE_PX;
+        for i in order {
+            let r = regions[i];
+            let s = Rect::from_two_pos(self.w2s(r.min), self.w2s(r.max));
+            if !s.expand(tol).contains(screen) {
+                continue;
+            }
+            // Corner handles reach a little further than the edges.
+            let near = |a: f32, b: f32, t: f32| (a - b).abs() <= t;
+            let ct = tol + 3.0;
+            let corner = |x: f32, y: f32| near(screen.x, x, ct) && near(screen.y, y, ct);
+            let (l, t, rr, b) = if corner(s.left(), s.top()) {
+                (true, true, false, false)
+            } else if corner(s.right(), s.top()) {
+                (false, true, true, false)
+            } else if corner(s.right(), s.bottom()) {
+                (false, false, true, true)
+            } else if corner(s.left(), s.bottom()) {
+                (true, false, false, true)
+            } else {
+                // Small pages on screen keep a middle to move them by.
+                let tol = tol.min(s.width() / 4.0).min(s.height() / 4.0).max(2.0);
+                (
+                    near(screen.x, s.left(), tol),
+                    near(screen.y, s.top(), tol),
+                    near(screen.x, s.right(), tol),
+                    near(screen.y, s.bottom(), tol),
+                )
+            };
+            if l || t || rr || b {
+                return Some((i, CropGrip::Edges { left: l, top: t, right: rr, bottom: b }));
+            }
+            if s.contains(screen) {
+                return Some((i, CropGrip::Slide));
+            }
+        }
+        None
+    }
+
+    /// The page being moved or resized, from its rect at the start of the drag.
+    fn drag_region(&mut self, index: usize, grip: CropGrip, orig: Rect, start: Pos2, w: Pos2, shift: bool) {
+        let g = self.grid_size;
+        let r = match grip {
+            CropGrip::Slide => {
+                let mut d = w - start;
+                if shift {
+                    d = snap(orig.min + d, g) - orig.min;
+                }
+                orig.translate(d)
+            }
+            CropGrip::Edges {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                let w = if shift { snap(w, g) } else { w };
+                let mut r = orig;
+                if left {
+                    r.min.x = w.x;
+                }
+                if right {
+                    r.max.x = w.x;
+                }
+                if top {
+                    r.min.y = w.y;
+                }
+                if bottom {
+                    r.max.y = w.y;
+                }
+                // Dragging an edge past the opposite one flips the page over it.
+                Rect::from_two_pos(r.min, r.max)
+            }
+        };
+        if let Some(slot) = self.active_set_mut().regions.get_mut(index) {
+            *slot = r;
+        }
+    }
+
+    fn file_stem(&self) -> String {
+        self.location.as_ref().map(Location::stem).unwrap_or_else(|| "board".into())
+    }
+
+    /// The PDF file name (without extension) for exporting `set` on its own.
+    fn export_file_name(&self, set: &ExportSet) -> String {
+        if self.export_sets.len() == 1 {
+            self.file_stem()
+        } else {
+            format!("{} - {}", self.file_stem(), safe_file_name(&set.name))
+        }
+    }
+
+    /// Distinct PDF file names (without extension) for exporting each of `sets`.
+    fn export_all_file_names(&self, sets: &[ExportSet]) -> Vec<String> {
+        let stem = self.file_stem();
+        let mut used = HashSet::new();
+        sets.iter()
+            .map(|set| {
+                // Sets with the same (or an unusable) name still get their own file.
+                let base = format!("{stem} - {}", safe_file_name(&set.name));
+                let mut name = base.clone();
+                let mut n = 2;
+                while !used.insert(name.to_lowercase()) {
+                    name = format!("{base} ({n})");
+                    n += 1;
+                }
+                name
+            })
+            .collect()
+    }
+
+    /// What every export draws: the items and links as they are now.
+    fn export_board(&self) -> export::Board {
+        let links = self
+            .link_lines()
+            .into_iter()
+            .map(|(i, a, b)| export::LinkLine {
+                a,
+                b,
+                color: self.links[i].color,
+                arrow: self.links[i].arrow,
+            })
+            .collect();
+        export::Board {
+            items: self.items.clone(),
+            links,
+            groups: self.groups.iter().map(|g| g.rect).collect(),
+            background: self.background,
+        }
+    }
+
+    /// Ask where to save, then write the active set as a PDF in the background.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_export(&mut self, ctx: &egui::Context) {
+        if self.active_set().regions.is_empty() {
+            self.set_status(ctx, "Drag on the board to choose what to export");
+            return;
+        }
+        let name = self.export_file_name(self.active_set());
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(format!("{name}.pdf"))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        let set = self.active_set().clone();
+        self.exporting += 1;
+        self.export_mode = false;
+        export::spawn(path, self.export_board(), set.regions, set.opts, self.tx.clone(), ctx.clone());
+    }
+
+    /// Ask for a folder, then write every set that has pages as its own PDF there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_export_all(&mut self, ctx: &egui::Context) {
+        let sets: Vec<ExportSet> = self.export_sets.iter().filter(|s| !s.regions.is_empty()).cloned().collect();
+        if sets.is_empty() {
+            self.set_status(ctx, "No set has any pages yet");
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.location.as_ref().and_then(|Location::File(p)| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        let board = Arc::new(self.export_board());
+        let names = self.export_all_file_names(&sets);
+        for (set, name) in sets.into_iter().zip(names) {
+            self.exporting += 1;
+            export::spawn_shared(
+                dir.join(format!("{name}.pdf")),
+                board.clone(),
+                set.regions,
+                set.opts,
+                self.tx.clone(),
+                ctx.clone(),
+            );
+        }
+        self.export_mode = false;
     }
 
     // ------------------------------------------------------------------- crop
@@ -1364,6 +2048,7 @@ impl App {
             return;
         };
         self.tool = Tool::Select;
+        self.export_mode = false;
         self.push_undo();
         self.cropping = Some(CropState {
             id: self.items[idx].id,
@@ -1381,7 +2066,14 @@ impl App {
             .find(|i| i.id == state.id)
             .is_none_or(|i| i.crop == state.orig.crop && i.center == state.orig.center);
         if unchanged {
-            self.undo.pop();
+            self.drop_crop_undo();
+        }
+    }
+
+    /// Forget the undo step of a crop that changed nothing, and any border growth along the way.
+    fn drop_crop_undo(&mut self) {
+        if let Some(before) = self.undo.pop() {
+            self.groups = before.groups;
         }
     }
 
@@ -1394,7 +2086,7 @@ impl App {
             it.size = state.orig.size;
             it.crop = state.orig.crop;
         }
-        self.undo.pop();
+        self.drop_crop_undo();
     }
 
     fn toggle_crop(&mut self, ctx: &egui::Context) {
@@ -1535,7 +2227,7 @@ impl App {
         let (center, size, local) = stroke_geometry(&points, width);
         self.push_undo();
         let id = self.alloc_id();
-        self.items.push(Item::new(
+        let mut it = Item::new(
             id,
             Content::Stroke(StrokeData {
                 points: Arc::new(local),
@@ -1544,7 +2236,11 @@ impl App {
             }),
             center,
             size,
-        ));
+        );
+        // Drawn in a group, it joins it.
+        it.group = self.groups.iter().rfind(|g| it.mostly_inside(g.rect)).map(|g| g.id);
+        self.items.push(it);
+        self.tidy_groups();
     }
 
     /// Erase stroke parts within `radius` (world units) of `w`, splitting strokes as needed.
@@ -1602,13 +2298,14 @@ impl App {
             }
             let width = s.width * it.scale;
             let color = s.color;
+            let group = it.group;
             let pieces: Vec<Item> = runs
                 .into_iter()
                 .map(|run| {
                     let world: Vec<Pos2> =
                         run.iter().map(|p| it.local_to_world(p.to_vec2())).collect();
                     let (center, size, local) = stroke_geometry(&world, width);
-                    Item::new(
+                    let mut piece = Item::new(
                         0,
                         Content::Stroke(StrokeData {
                             points: Arc::new(local),
@@ -1617,7 +2314,9 @@ impl App {
                         }),
                         center,
                         size,
-                    )
+                    );
+                    piece.group = group;
+                    piece
                 })
                 .collect();
             let n = pieces.len();
@@ -1630,11 +2329,13 @@ impl App {
         }
         // Erasing a linked stroke replaces it with new pieces.
         self.prune_links();
+        self.tidy_groups();
         changed
     }
 
     // -------------------------------------------------------------- clipboard
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn paste(&mut self, ctx: &egui::Context, text: Option<String>) {
         let at = self.cursor_world(ctx);
         if let Some(cb) = self.clipboard.as_mut() {
@@ -1676,44 +2377,49 @@ impl App {
         }
     }
 
-    /// Copies the first selected image (cropped) to the system clipboard.
-    fn copy(&mut self, ctx: &egui::Context) -> bool {
-        let Some(it) = self
+    /// The first selected image, cropped, as RGBA pixels.
+    fn selected_image_pixels(&self) -> Option<Result<image::RgbaImage, String>> {
+        let it = self
             .selected()
-            .find(|i| matches!(i.content, Content::Image(_)))
-        else {
-            return false;
+            .find(|i| matches!(i.content, Content::Image(_)))?;
+        let Content::Image(a) = &it.content else {
+            return None;
         };
         let crop = it.crop;
-        let result = match &it.content {
-            Content::Image(a) => loader::decode_dynamic(&a.bytes)
-                .and_then(|img| {
-                    let (w, h) = (img.width() as f32, img.height() as f32);
-                    let px = Rect::from_min_max(
-                        pos2(crop.min.x * w, crop.min.y * h),
-                        pos2(crop.max.x * w, crop.max.y * h),
-                    );
-                    let rgba = img
-                        .crop_imm(
-                            px.min.x.round() as u32,
-                            px.min.y.round() as u32,
-                            (px.width().round() as u32).max(1),
-                            (px.height().round() as u32).max(1),
-                        )
-                        .to_rgba8();
-                    let data = arboard::ImageData {
-                        width: rgba.width() as usize,
-                        height: rgba.height() as usize,
-                        bytes: rgba.into_raw().into(),
-                    };
-                    self.clipboard
-                        .as_mut()
-                        .ok_or("no clipboard".to_string())?
-                        .set_image(data)
-                        .map_err(|e| e.to_string())
-                }),
-            Content::Stroke(_) => return false,
+        Some(loader::decode_dynamic(&a.bytes).map(|img| {
+            let (w, h) = (img.width() as f32, img.height() as f32);
+            let px = Rect::from_min_max(
+                pos2(crop.min.x * w, crop.min.y * h),
+                pos2(crop.max.x * w, crop.max.y * h),
+            );
+            img.crop_imm(
+                px.min.x.round() as u32,
+                px.min.y.round() as u32,
+                (px.width().round() as u32).max(1),
+                (px.height().round() as u32).max(1),
+            )
+            .to_rgba8()
+        }))
+    }
+
+    /// Copies the first selected image (cropped) to the system clipboard.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy(&mut self, ctx: &egui::Context) -> bool {
+        let Some(pixels) = self.selected_image_pixels() else {
+            return false;
         };
+        let result = pixels.and_then(|rgba| {
+            let data = arboard::ImageData {
+                width: rgba.width() as usize,
+                height: rgba.height() as usize,
+                bytes: rgba.into_raw().into(),
+            };
+            self.clipboard
+                .as_mut()
+                .ok_or("no clipboard".to_string())?
+                .set_image(data)
+                .map_err(|e| e.to_string())
+        });
         match result {
             Ok(()) => {
                 self.set_status(ctx, "Copied to clipboard");
@@ -1728,6 +2434,7 @@ impl App {
 
     // ------------------------------------------------------------------ input
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn handle_dropped(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped.is_empty() {
@@ -1764,7 +2471,9 @@ impl App {
                     }
                 }
                 // egui-winit swallows the Ctrl+V press when the clipboard holds no text
-                // (e.g. an image), but still reports the release.
+                // (e.g. an image), but still reports the release. (In the browser, pasted
+                // images arrive through the page's paste event instead.)
+                #[cfg(not(target_arch = "wasm32"))]
                 Event::Key {
                     key: Key::V,
                     pressed: false,
@@ -1783,6 +2492,37 @@ impl App {
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let none = Modifiers::NONE;
+
+        if k(cmd, Key::E) {
+            self.toggle_export_mode();
+        }
+        if self.export_mode {
+            if k(none, Key::Escape) {
+                // First drop the page selection, then leave.
+                if self.export_sel.take().is_none() {
+                    self.export_mode = false;
+                }
+            } else if k(none, Key::Enter) {
+                self.start_export(ctx);
+            } else if k(none, Key::Delete) || k(none, Key::Backspace) {
+                self.remove_export_region();
+            }
+            // Arrows nudge the selected page by a board pixel, or a grid step with Shift.
+            for (key, d) in [
+                (Key::ArrowLeft, vec2(-1.0, 0.0)),
+                (Key::ArrowRight, vec2(1.0, 0.0)),
+                (Key::ArrowUp, vec2(0.0, -1.0)),
+                (Key::ArrowDown, vec2(0.0, 1.0)),
+            ] {
+                if self.export_sel.is_some() {
+                    if k(none, key) {
+                        self.nudge_export_region(d);
+                    } else if k(Modifiers::SHIFT, key) {
+                        self.nudge_export_region(d * self.grid_size);
+                    }
+                }
+            }
+        }
 
         if self.cropping.is_some() {
             if k(none, Key::Escape) {
@@ -1805,6 +2545,7 @@ impl App {
             self.save_board(ctx, false);
         }
         if k(cmd_shift, Key::T) {
+            #[cfg(not(target_arch = "wasm32"))]
             self.toggle_on_top(ctx);
         } else if k(cmd, Key::T) {
             self.reset_transform();
@@ -1826,6 +2567,11 @@ impl App {
         }
         if k(cmd, Key::P) {
             self.arrange();
+        }
+        if k(cmd_shift, Key::G) {
+            self.ungroup_selected();
+        } else if k(cmd, Key::G) {
+            self.group_selected(ctx);
         }
         if k(cmd, Key::Num0) {
             let c = self.canvas_rect.center();
@@ -1851,6 +2597,11 @@ impl App {
             self.flip(false);
         } else if k(none, Key::H) {
             self.flip(true);
+        }
+        if k(Modifiers::SHIFT, Key::R) {
+            self.rotate_quarter(false);
+        } else if k(none, Key::R) {
+            self.rotate_quarter(true);
         }
         if k(none, Key::F) {
             self.fit();
@@ -1908,6 +2659,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn toggle_on_top(&mut self, ctx: &egui::Context) {
         self.always_on_top = !self.always_on_top;
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.always_on_top {
@@ -1919,6 +2671,23 @@ impl App {
 
     fn begin_primary_drag(&mut self, origin: Pos2, mods: Modifiers) {
         let w = self.s2w(origin);
+        if self.export_mode {
+            // Alt always draws a new page, even on top of an existing one.
+            if let Some((index, grip)) = self.hit_region(origin).filter(|_| !mods.alt) {
+                self.push_undo();
+                self.export_sel = Some(index);
+                self.drag = Drag::RegionEdit {
+                    index,
+                    grip,
+                    orig: self.active_set().regions[index],
+                    start: w,
+                };
+                return;
+            }
+            let w = if mods.shift { snap(w, self.grid_size) } else { w };
+            self.drag = Drag::Region { start: w, at: w };
+            return;
+        }
         if self.cropping.is_some() {
             if let (Some(grip), Some((idx, full))) = (self.hit_crop(origin), self.crop_target()) {
                 let orig = self.items[idx].clone();
@@ -1971,6 +2740,7 @@ impl App {
                     let frame = self.selection_frame().expect("handle implies selection");
                     let corners = frame.corners();
                     self.push_undo();
+                    let groups = self.groups_at_start();
                     let sel = || (0..self.items.len()).filter(|&i| self.items[i].selected);
                     self.drag = match h {
                         Handle::Scale(i) => Drag::Scale {
@@ -1979,6 +2749,7 @@ impl App {
                             orig: sel()
                                 .map(|i| (i, self.items[i].center, self.items[i].scale))
                                 .collect(),
+                            groups,
                         },
                         Handle::Rotate => {
                             let orig: Vec<_> = sel()
@@ -1989,25 +2760,30 @@ impl App {
                                 a0: (w - frame.center).angle(),
                                 base_rot: if orig.len() == 1 { orig[0].2 } else { 0.0 },
                                 orig,
+                                groups,
                             }
                         }
                     };
                 } else if let Some(i) = self.hit_item(w) {
-                    if !self.items[i].selected {
+                    let group = self.items[i].group;
+                    if self.groups.iter().any(|g| g.selected && Some(g.id) == group) {
+                        // The border moves the group; its items move on their own within it.
+                        self.deselect_all();
+                        self.items[i].selected = true;
+                    } else if !self.items[i].selected {
                         if !mods.shift && !mods.command {
                             self.deselect_all();
                         }
                         self.items[i].selected = true;
                     }
-                    self.push_undo();
-                    self.drag = Drag::Move {
-                        start: w,
-                        anchor: self.snap_anchor().unwrap_or(w),
-                        orig: (0..self.items.len())
-                            .filter(|&i| self.items[i].selected)
-                            .map(|i| (i, self.items[i].center))
-                            .collect(),
-                    };
+                    self.begin_move(w);
+                } else if let Some(g) = self.hit_group(w) {
+                    let whole = self.whole_groups().contains(&self.groups[g].id);
+                    if !whole && !mods.shift && !mods.command {
+                        self.deselect_all();
+                    }
+                    self.set_group_selected(g, true);
+                    self.begin_move(w);
                 } else {
                     let base = if mods.shift || mods.command {
                         self.selected().map(|i| i.id).collect()
@@ -2021,10 +2797,34 @@ impl App {
         }
     }
 
+    /// Start dragging the selection from `w`.
+    fn begin_move(&mut self, w: Pos2) {
+        self.push_undo();
+        self.drag = Drag::Move {
+            start: w,
+            anchor: self.snap_anchor().unwrap_or(w),
+            orig: (0..self.items.len())
+                .filter(|&i| self.items[i].selected)
+                .map(|i| (i, self.items[i].center, self.items[i].group))
+                .collect(),
+            groups: self.groups_at_start(),
+        };
+    }
+
     fn continue_drag(&mut self, pos: Pos2, mods: Modifiers) {
         let w = self.s2w(pos);
         let zoom = self.zoom;
         let grid = self.grid_size;
+        if let Drag::RegionEdit {
+            index,
+            grip,
+            orig,
+            start,
+        } = self.drag
+        {
+            self.drag_region(index, grip, orig, start, w, mods.shift);
+            return;
+        }
         if let Drag::Crop {
             grip,
             orig,
@@ -2042,7 +2842,7 @@ impl App {
             return;
         }
         match &mut self.drag {
-            Drag::None | Drag::Crop { .. } => {}
+            Drag::None | Drag::Crop { .. } | Drag::RegionEdit { .. } => {}
             Drag::Pan { last } => {
                 self.pan += pos - *last;
                 *last = pos;
@@ -2051,21 +2851,27 @@ impl App {
                 start,
                 anchor,
                 orig,
+                groups,
             } => {
                 let mut d = w - *start;
                 if mods.shift {
                     d = snap(*anchor + d, grid) - *anchor;
                 }
-                for &(i, c) in orig.iter() {
+                // A single item also goes where the pointer is, so big ones can join too.
+                let at = (orig.len() == 1).then_some(w);
+                for &(i, c, group) in orig.iter() {
                     if let Some(it) = self.items.get_mut(i) {
                         it.center = c + d;
+                        it.group = group_after_move(it, at, group, groups);
                     }
                 }
+                place_groups(&mut self.groups, groups, |g| g.rect = g.rect.translate(d));
             }
             Drag::Scale {
                 anchor,
                 start,
                 orig,
+                groups,
             } => {
                 // With Shift, the dragged corner lands on a grid point.
                 let w = if mods.shift { snap(w, grid) } else { w };
@@ -2077,12 +2883,18 @@ impl App {
                         it.scale = sc * s;
                     }
                 }
+                place_groups(&mut self.groups, groups, |g| {
+                    let at = |p: Pos2| *anchor + (p - *anchor) * s;
+                    g.rect = Rect::from_min_max(at(g.rect.min), at(g.rect.max));
+                    g.pad *= s;
+                });
             }
             Drag::Rotate {
                 pivot,
                 a0,
                 base_rot,
                 orig,
+                groups,
             } => {
                 let mut delta = (w - *pivot).angle() - *a0;
                 if mods.shift {
@@ -2094,6 +2906,8 @@ impl App {
                         it.rotation = r + delta;
                     }
                 }
+                // Borders stay upright, so they are fitted to the turned items again.
+                place_groups(&mut self.groups, groups, |g| g.rect = Rect::NOTHING);
             }
             Drag::Rubber { start, base } => {
                 let r = Rect::from_two_pos(*start, w);
@@ -2123,7 +2937,9 @@ impl App {
                 self.drag = Drag::Erase { changed: c || now };
             }
             Drag::Link { at, .. } | Drag::Pin { at, .. } => *at = w,
+            Drag::Region { at, .. } => *at = if mods.shift { snap(w, grid) } else { w },
         }
+        self.tidy_groups();
     }
 
     fn end_drag(&mut self, ctx: &egui::Context) {
@@ -2166,11 +2982,28 @@ impl App {
                     None => self.set_status(ctx, "Drop a pin on an item to move it"),
                 }
             }
+            Drag::Region { start, at } => self.add_export_region(ctx, Rect::from_two_pos(start, at)),
+            Drag::RegionEdit { index, orig, .. } => {
+                let now = self.active_set().regions.get(index).copied();
+                if now == Some(orig) {
+                    // Just a press: no change to undo.
+                    self.undo.pop();
+                } else if now.is_some_and(|r| self.region_too_small(r)) {
+                    self.active_set_mut().regions[index] = orig;
+                    self.undo.pop();
+                    self.set_status(ctx, "A page can't be that small");
+                }
+            }
             _ => {}
         }
     }
 
     fn click(&mut self, w: Pos2, mods: Modifiers) {
+        if self.export_mode {
+            // Clicking a page selects it; clicking elsewhere drops the selection.
+            self.export_sel = self.hit_region(self.w2s(w)).map(|(i, _)| i);
+            return;
+        }
         if self.cropping.is_some() {
             if self.hit_crop(self.w2s(w)).is_some() {
                 return;
@@ -2205,8 +3038,14 @@ impl App {
                     self.items[i].selected = true;
                 }
                 None => {
-                    if !mods.shift && !mods.command {
+                    let group = self.hit_group(w);
+                    let add = mods.shift || mods.command;
+                    let whole = group.is_some_and(|g| self.whole_groups().contains(&self.groups[g].id));
+                    if !add {
                         self.deselect_all();
+                    }
+                    if let Some(g) = group {
+                        self.set_group_selected(g, !(add && whole));
                     }
                 }
             },
@@ -2224,6 +3063,9 @@ impl App {
     }
 
     fn double_click(&mut self, w: Pos2) {
+        if self.export_mode {
+            return;
+        }
         if self.cropping.is_some() {
             self.finish_crop();
             return;
@@ -2237,7 +3079,10 @@ impl App {
                 let r = self.items[i].world_aabb();
                 self.fit_rect(r);
             }
-            None => self.fit(),
+            None => match self.hit_group(w) {
+                Some(g) => self.fit_rect(self.groups[g].rect),
+                None => self.fit(),
+            },
         }
     }
 
@@ -2336,6 +3181,11 @@ impl App {
                         self.deselect_all();
                         self.items[i].selected = true;
                     }
+                } else if let Some(g) = self.hit_group(w) {
+                    if !self.whole_groups().contains(&self.groups[g].id) {
+                        self.deselect_all();
+                        self.set_group_selected(g, true);
+                    }
                 }
             }
         }
@@ -2352,6 +3202,17 @@ impl App {
                 CursorIcon::Grab
             } else if space {
                 CursorIcon::Grab
+            } else if self.export_mode {
+                let grip = match self.drag {
+                    Drag::RegionEdit { grip, .. } => Some(grip),
+                    Drag::Region { .. } => None,
+                    _ if mods.alt => None,
+                    _ => hover.and_then(|p| self.hit_region(p)).map(|(_, g)| g),
+                };
+                match grip {
+                    Some(g) => crop_grip_cursor(g),
+                    None => CursorIcon::Crosshair,
+                }
             } else {
                 match self.tool {
                     Tool::Pen => CursorIcon::Crosshair,
@@ -2363,20 +3224,7 @@ impl App {
                     Tool::Eraser => CursorIcon::None,
                     Tool::Select if self.cropping.is_some() => {
                         match hover.and_then(|p| self.hit_crop(p)) {
-                            Some(CropGrip::Edges {
-                                left,
-                                top,
-                                right,
-                                bottom,
-                            }) => match (left || right, top || bottom) {
-                                (true, true) if (left && top) || (right && bottom) => {
-                                    CursorIcon::ResizeNwSe
-                                }
-                                (true, true) => CursorIcon::ResizeNeSw,
-                                (true, false) => CursorIcon::ResizeHorizontal,
-                                _ => CursorIcon::ResizeVertical,
-                            },
-                            Some(CropGrip::Slide) => CursorIcon::Move,
+                            Some(g) => crop_grip_cursor(g),
                             None => CursorIcon::Default,
                         }
                     }
@@ -2395,6 +3243,9 @@ impl App {
                         None => match hover.and_then(|p| self.hit_item(self.s2w(p))) {
                             Some(i) if self.items[i].selected => CursorIcon::Move,
                             Some(_) => CursorIcon::PointingHand,
+                            None if hover.is_some_and(|p| self.hit_group(self.s2w(p)).is_some()) => {
+                                CursorIcon::Move
+                            }
                             None => CursorIcon::Default,
                         },
                     },
@@ -2411,6 +3262,8 @@ impl App {
             .filter(|p| rect.contains(*p))
             .and_then(|p| self.hit_item(self.s2w(p)))
             .map(|i| self.items[i].id);
+        self.tidy_groups();
+        self.draw_groups(&painter, hover.filter(|p| rect.contains(*p)));
         // Layers: images, then links between them, then pen strokes on top.
         let (strokes, others): (Vec<&Item>, Vec<&Item>) =
             self.items.iter().partition(|it| it.is_stroke());
@@ -2426,6 +3279,7 @@ impl App {
             self.draw_item(&painter, it);
         }
         self.draw_selection(&painter);
+        self.draw_export_regions(&painter);
         self.draw_overlays(&ctx, &painter, rect, hover);
     }
 
@@ -2452,6 +3306,33 @@ impl App {
                 y += step;
             }
             x += step;
+        }
+    }
+
+    /// Group borders, under everything else. The one a press would grab is highlighted, and so
+    /// are those that items being moved are about to join.
+    fn draw_groups(&self, painter: &egui::Painter, hover: Option<Pos2>) {
+        let whole = self.whole_groups();
+        let hovered = hover
+            .filter(|_| self.tool == Tool::Select && !self.export_mode && matches!(self.drag, Drag::None))
+            .and_then(|p| self.hit_group(self.s2w(p)));
+        let joining: HashSet<u64> = match &self.drag {
+            Drag::Move { orig, .. } => orig
+                .iter()
+                .filter_map(|&(i, _, from)| self.items.get(i)?.group.filter(|g| Some(*g) != from))
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let c = group_color(self.background);
+        for (i, g) in self.groups.iter().enumerate() {
+            let r = Rect::from_min_max(self.w2s(g.rect.min), self.w2s(g.rect.max));
+            painter.rect_filled(r, 0.0, c.gamma_multiply(0.06));
+            let stroke = if whole.contains(&g.id) || joining.contains(&g.id) || hovered == Some(i) {
+                Stroke::new(GROUP_PX + 1.0, ACCENT)
+            } else {
+                Stroke::new(GROUP_PX, c)
+            };
+            painter.rect_stroke(r, 0.0, stroke, StrokeKind::Middle);
         }
     }
 
@@ -2647,6 +3528,55 @@ impl App {
         }
     }
 
+    /// The pages of the active export set, numbered, plus the one being dragged out. The
+    /// selected page gets resize handles and its size.
+    fn draw_export_regions(&self, painter: &egui::Painter) {
+        if !self.export_mode {
+            return;
+        }
+        let regions = &self.active_set().regions;
+        let live = match self.drag {
+            Drag::Region { start, at } => Some(Rect::from_two_pos(start, at)),
+            _ => None,
+        };
+        let sel = self.export_sel.filter(|&i| i < regions.len());
+        // The selected page draws last so it stays on top of overlapping ones.
+        let order = (0..regions.len()).filter(|&i| Some(i) != sel).chain(sel);
+        let pages = order.map(|i| (i, regions[i], Some(i) == sel)).chain(live.map(|r| (regions.len(), r, true)));
+        for (i, r, active) in pages {
+            let s = Rect::from_two_pos(self.w2s(r.min), self.w2s(r.max));
+            let (fill, width) = if active { (0.14, 2.0) } else { (0.06, 1.25) };
+            painter.rect_filled(s, 0.0, ACCENT.gamma_multiply(fill));
+            painter.rect_stroke(s, 0.0, Stroke::new(width, ACCENT), StrokeKind::Outside);
+            let label = if active {
+                format!("{}  ·  {:.0} × {:.0} px", i + 1, r.width(), r.height())
+            } else {
+                format!("{}", i + 1)
+            };
+            let galley = painter.layout_no_wrap(label, FontId::proportional(13.0), Color32::WHITE);
+            let tag = Rect::from_min_size(s.left_top(), galley.size() + vec2(10.0, 4.0));
+            painter.rect_filled(tag, 0.0, ACCENT);
+            painter.galley(tag.min + vec2(5.0, 2.0), galley, Color32::WHITE);
+            if active && i < regions.len() {
+                let c = s.center();
+                for p in [
+                    s.left_top(),
+                    s.right_top(),
+                    s.right_bottom(),
+                    s.left_bottom(),
+                    pos2(c.x, s.top()),
+                    pos2(s.right(), c.y),
+                    pos2(c.x, s.bottom()),
+                    pos2(s.left(), c.y),
+                ] {
+                    let h = Rect::from_center_size(p, Vec2::splat(8.0));
+                    painter.rect_filled(h, 1.0, Color32::WHITE);
+                    painter.rect_stroke(h, 1.0, Stroke::new(1.5, ACCENT), StrokeKind::Middle);
+                }
+            }
+        }
+    }
+
     fn draw_overlays(
         &self,
         ctx: &egui::Context,
@@ -2798,6 +3728,25 @@ impl App {
                     }
                 });
             });
+            let can_group = self.selected().nth(1).is_some();
+            if ui.add_enabled(can_group, egui::Button::new("Group\tCtrl+G")).clicked() {
+                self.group_selected(ctx);
+                ui.close();
+            }
+            if self.selected().any(|it| it.group.is_some()) {
+                if ui.button("Ungroup\tCtrl+Shift+G").clicked() {
+                    self.ungroup_selected();
+                    ui.close();
+                }
+                if ui.button("Remove from group").clicked() {
+                    self.leave_groups();
+                    ui.close();
+                }
+                if ui.button("Fit group border").clicked() {
+                    self.fit_group_borders();
+                    ui.close();
+                }
+            }
             if self.any_link_selected() {
                 ui.separator();
                 if ui.button("Reverse link direction").clicked() {
@@ -2811,6 +3760,14 @@ impl App {
                 ui.separator();
             }
             ui.menu_button("Transform", |ui| {
+                if ui.button("Rotate 90° right\tR").clicked() {
+                    self.rotate_quarter(true);
+                    ui.close();
+                }
+                if ui.button("Rotate 90° left\tShift+R").clicked() {
+                    self.rotate_quarter(false);
+                    ui.close();
+                }
                 if ui.button("Flip horizontal\tH").clicked() {
                     self.flip(true);
                     ui.close();
@@ -2851,6 +3808,12 @@ impl App {
             self.fit();
             ui.close();
         }
+        if ui.button("Export PDF…\tCtrl+E").clicked() {
+            if !self.export_mode {
+                self.toggle_export_mode();
+            }
+            ui.close();
+        }
         ui.separator();
         ui.menu_button("View", |ui| {
             for (name, c) in BACKGROUNDS {
@@ -2863,13 +3826,18 @@ impl App {
             ui.separator();
             ui.checkbox(&mut self.grid, "Dot grid\tG");
             ui.checkbox(&mut self.show_toolbar, "Toolbar\tTab");
-            let mut on_top = self.always_on_top;
-            if ui.checkbox(&mut on_top, "Always on top\tCtrl+Shift+T").clicked() {
-                self.toggle_on_top(ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut on_top = self.always_on_top;
+                if ui.checkbox(&mut on_top, "Always on top\tCtrl+Shift+T").clicked() {
+                    self.toggle_on_top(ctx);
+                }
             }
         });
         ui.menu_button("File", |ui| {
-            if ui.button("New\tCtrl+N").clicked() {
+            // Browsers keep Ctrl+N for a new window.
+            let new_label = if cfg!(target_arch = "wasm32") { "New" } else { "New\tCtrl+N" };
+            if ui.button(new_label).clicked() {
                 ui.close();
                 self.request(ctx, Pending::New);
             }
@@ -2884,6 +3852,12 @@ impl App {
             if ui.button("Save as…\tCtrl+Shift+S").clicked() {
                 ui.close();
                 self.save_board(ctx, true);
+            }
+            if ui.button("Export PDF…\tCtrl+E").clicked() {
+                ui.close();
+                if !self.export_mode {
+                    self.toggle_export_mode();
+                }
             }
         });
         if ui.button("Shortcuts\tF1").clicked() {
@@ -2908,7 +3882,10 @@ impl App {
                             (Tool::Link, "Link", "Connect items: drag from one to another  (L)"),
                         ] {
                             if ui
-                                .selectable_label(self.tool == tool && self.cropping.is_none(), label)
+                                .selectable_label(
+                                    self.tool == tool && self.cropping.is_none() && !self.export_mode,
+                                    label,
+                                )
                                 .on_hover_text(tip)
                                 .clicked()
                             {
@@ -2927,6 +3904,13 @@ impl App {
                             .clicked()
                         {
                             self.toggle_crop(ctx);
+                        }
+                        if ui
+                            .selectable_label(self.export_mode, "PDF")
+                            .on_hover_text("Export regions of the board as PDF pages  (Ctrl+E)")
+                            .clicked()
+                        {
+                            self.toggle_export_mode();
                         }
                         ui.separator();
                         self.grid_controls(ui);
@@ -3005,6 +3989,294 @@ impl App {
         self.set_grid_size(size);
     }
 
+    /// Page sets, their pages and options while picking export regions.
+    fn export_panel(&mut self, ctx: &egui::Context) {
+        enum Act {
+            Export,
+            ExportAll,
+            Close,
+            NewSet,
+            DuplicateSet,
+            DeleteSet,
+            Add(Rect),
+            Remove(usize),
+            Swap(usize, usize),
+        }
+        let mut act = None;
+        // Panel edits are compared against this to record undo steps.
+        let before = self.export_sets.clone();
+        let mut select_set = None;
+        let mut select_page = None;
+        let pad = PIN_PX * 2.0 / self.zoom;
+        let sel_aabb = self.union_aabb(true).map(|r| r.expand(pad));
+        let board_aabb = self.union_aabb(false).map(|r| r.expand(pad));
+        let any_sel = self.any_selected();
+        let grid = self.grid_size;
+        let n_sets = self.export_sets.len();
+        let n_with_pages = self.export_sets.iter().filter(|s| !s.regions.is_empty()).count();
+
+        egui::Window::new("Export PDF")
+            .anchor(Align2::RIGHT_TOP, vec2(-10.0, 10.0))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                // ---- sets
+                ui.horizontal(|ui| {
+                    ui.label("Set");
+                    let current = self.export_set;
+                    egui::ComboBox::from_id_salt("export-set")
+                        .selected_text(self.export_sets[current].name.clone())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (i, set) in self.export_sets.iter().enumerate() {
+                                let n = set.regions.len();
+                                let text = format!("{}  ({n} page{})", set.name, if n == 1 { "" } else { "s" });
+                                if ui.selectable_label(i == current, text).clicked() {
+                                    select_set = Some(i);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Each set exports as its own PDF, with its own pages and options");
+                    if ui.small_button("➕").on_hover_text("New empty set").clicked() {
+                        act = Some(Act::NewSet);
+                    }
+                    if ui.small_button("⧉").on_hover_text("Duplicate this set").clicked() {
+                        act = Some(Act::DuplicateSet);
+                    }
+                    if ui
+                        .add_enabled(n_sets > 1, egui::Button::new("🗑").small())
+                        .on_hover_text("Delete this set")
+                        .clicked()
+                    {
+                        act = Some(Act::DeleteSet);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut self.export_sets[self.export_set].name).desired_width(190.0));
+                });
+                ui.separator();
+
+                // ---- pages
+                ui.label(
+                    "Drag on the board to add a page; drag a page or its edges to move or resize it.\n\
+                     Shift snaps to the grid, Alt draws a new page over an existing one.",
+                );
+                ui.add_space(4.0);
+                let set = &mut self.export_sets[self.export_set];
+                let n = set.regions.len();
+                if n == 0 {
+                    ui.weak("No pages in this set yet.");
+                }
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for (i, r) in set.regions.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let text = format!("Page {}: {:.0} × {:.0} px", i + 1, r.width(), r.height());
+                            if ui.selectable_label(self.export_sel == Some(i), text).clicked() {
+                                select_page = Some(if self.export_sel == Some(i) { None } else { Some(i) });
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("🗙").on_hover_text("Remove this page").clicked() {
+                                    act = Some(Act::Remove(i));
+                                }
+                                if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Move later").clicked() {
+                                    act = Some(Act::Swap(i, i + 1));
+                                }
+                                if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Move earlier").clicked() {
+                                    act = Some(Act::Swap(i, i - 1));
+                                }
+                            });
+                        });
+                    }
+                });
+
+                // The selected page's position and size, to type exact values.
+                if let Some(i) = self.export_sel.filter(|&i| i < n) {
+                    let r = &mut set.regions[i];
+                    let (mut x, mut y, mut w, mut h) = (r.min.x, r.min.y, r.width(), r.height());
+                    ui.add_space(2.0);
+                    egui::Grid::new("export-page").num_columns(4).show(ui, |ui| {
+                        let speed = (1.0 / self.zoom).max(0.1);
+                        ui.label("X");
+                        ui.add(egui::DragValue::new(&mut x).speed(speed).max_decimals(1));
+                        ui.label("Y");
+                        ui.add(egui::DragValue::new(&mut y).speed(speed).max_decimals(1));
+                        ui.end_row();
+                        ui.label("Width");
+                        ui.add(egui::DragValue::new(&mut w).speed(speed).range(1.0..=1.0e6).max_decimals(1));
+                        ui.label("Height");
+                        ui.add(egui::DragValue::new(&mut h).speed(speed).range(1.0..=1.0e6).max_decimals(1));
+                        ui.end_row();
+                    });
+                    // Only rebuild the rect when a value changed, so rounding never edits it.
+                    if (x, y, w, h) != (r.min.x, r.min.y, r.width(), r.height()) {
+                        *r = Rect::from_min_size(pos2(x, y), vec2(w, h));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(any_sel, egui::Button::new("Fit to selection"))
+                            .on_hover_text("Make this page cover the selected items")
+                            .clicked()
+                        {
+                            if let Some(a) = sel_aabb {
+                                *r = a;
+                            }
+                        }
+                        if ui.button("Snap to grid").on_hover_text("Move the corners to the nearest grid points").clicked() {
+                            let (a, b) = (snap(r.min, grid), snap(r.max, grid));
+                            if a.x < b.x && a.y < b.y {
+                                *r = Rect::from_min_max(a, b);
+                            }
+                        }
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(any_sel, egui::Button::new("Add selection")).clicked() {
+                        act = sel_aabb.map(Act::Add);
+                    }
+                    if ui.add_enabled(board_aabb.is_some(), egui::Button::new("Add whole board")).clicked() {
+                        act = board_aabb.map(Act::Add);
+                    }
+                    if ui.add_enabled(n > 0, egui::Button::new("Clear")).on_hover_text("Remove every page of this set").clicked() {
+                        set.regions.clear();
+                    }
+                });
+                ui.separator();
+
+                // ---- options of this set
+                let opts = &mut set.opts;
+                egui::Grid::new("export-opts").num_columns(2).show(ui, |ui| {
+                    ui.label("Paper");
+                    egui::ComboBox::from_id_salt("export-paper")
+                        .selected_text(opts.paper.label())
+                        .show_ui(ui, |ui| {
+                            for p in export::Paper::ALL {
+                                ui.selectable_value(&mut opts.paper, p, p.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Fit to region: one board pixel prints at 1/96 inch.\n\
+                             Paper sizes turn to match each region.",
+                        );
+                    ui.end_row();
+                    ui.label("Margin");
+                    ui.add(
+                        egui::DragValue::new(&mut opts.margin_mm)
+                            .range(0.0..=100.0)
+                            .speed(0.5)
+                            .suffix(" mm"),
+                    );
+                    ui.end_row();
+                    ui.label("Images");
+                    let dpi_label =
+                        |d: Option<u32>| d.map_or("Full resolution".to_string(), |d| format!("Up to {d} dpi"));
+                    egui::ComboBox::from_id_salt("export-dpi")
+                        .selected_text(dpi_label(opts.max_dpi))
+                        .show_ui(ui, |ui| {
+                            for d in [Some(150), Some(300), Some(600), None] {
+                                ui.selectable_value(&mut opts.max_dpi, d, dpi_label(d));
+                            }
+                        })
+                        .response
+                        .on_hover_text("Images sharper than this on the page are downscaled to keep the file small.");
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut opts.background, "Background colour");
+                    ui.checkbox(&mut opts.links, "Links")
+                        .on_hover_text("Include the links between items, with their pins");
+                    ui.checkbox(&mut opts.groups, "Group borders");
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let label = if n > 1 { format!("Export {n} pages…") } else { "Export…".into() };
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new(label))
+                        .on_hover_text("Export this set  (Enter)")
+                        .clicked()
+                    {
+                        act = Some(Act::Export);
+                    }
+                    if n_sets > 1
+                        && ui
+                            .add_enabled(n_with_pages > 0, egui::Button::new("Export all sets…"))
+                            .on_hover_text("One PDF per set, into a folder you choose")
+                            .clicked()
+                    {
+                        act = Some(Act::ExportAll);
+                    }
+                    if ui.button("Close").on_hover_text("Esc").clicked() {
+                        act = Some(Act::Close);
+                    }
+                });
+            });
+
+        // Typing a name or dragging a value is one undo step, recorded when it starts.
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.focused().is_some());
+        if self.export_sets != before && !self.export_undo_open {
+            let now = std::mem::replace(&mut self.export_sets, before);
+            self.push_undo();
+            self.export_sets = now;
+            self.export_undo_open = busy;
+        } else if !busy {
+            self.export_undo_open = false;
+        }
+
+        if let Some(i) = select_set {
+            self.select_export_set(i);
+        }
+        if let Some(p) = select_page {
+            self.export_sel = p;
+        }
+        match act {
+            None => {}
+            Some(Act::Export) => self.start_export(ctx),
+            Some(Act::ExportAll) => self.start_export_all(ctx),
+            Some(Act::Close) => self.export_mode = false,
+            Some(Act::NewSet) => {
+                self.push_undo();
+                let name = self.unused_set_name("Pages");
+                let mut set = ExportSet::new(name);
+                set.opts = self.active_set().opts.clone();
+                self.export_sets.push(set);
+                self.select_export_set(self.export_sets.len() - 1);
+            }
+            Some(Act::DuplicateSet) => {
+                self.push_undo();
+                let mut set = self.active_set().clone();
+                set.name = self.unused_set_name(&format!("{} copy", set.name));
+                self.export_sets.insert(self.export_set + 1, set);
+                self.select_export_set(self.export_set + 1);
+            }
+            Some(Act::DeleteSet) => {
+                if self.export_sets.len() > 1 {
+                    self.push_undo();
+                    self.export_sets.remove(self.export_set);
+                    self.export_set = self.export_set.min(self.export_sets.len() - 1);
+                    self.export_sel = None;
+                }
+            }
+            Some(Act::Add(r)) => self.add_export_region(ctx, r),
+            Some(Act::Remove(i)) => {
+                self.export_sel = Some(i);
+                self.remove_export_region();
+                self.export_sel = None;
+            }
+            Some(Act::Swap(a, b)) => {
+                self.push_undo();
+                self.active_set_mut().regions.swap(a, b);
+                if self.export_sel == Some(a) {
+                    self.export_sel = Some(b);
+                } else if self.export_sel == Some(b) {
+                    self.export_sel = Some(a);
+                }
+            }
+        }
+    }
+
     fn hud(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         if self.status.as_ref().is_some_and(|(_, until)| *until < now) {
@@ -3024,6 +4296,13 @@ impl App {
         }
         if self.loading > 0 {
             parts.push("loading…".into());
+        }
+        if self.exporting > 0 {
+            parts.push("exporting PDF…".into());
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(b) = self.web.busy() {
+            parts.push(b.into());
         }
         if let Some((s, until)) = &self.status {
             parts.push(s.clone());
@@ -3099,16 +4378,26 @@ impl App {
             ("Select", "Click, Shift+click, drag a box"),
             ("Scale", "Drag a corner handle"),
             ("Rotate", "Drag just outside a corner (Shift snaps 15°)"),
+            ("Rotate by 90°", "R right, Shift+R left"),
             ("Paste / Copy / Cut", "Ctrl+V / Ctrl+C / Ctrl+X"),
             ("Duplicate / Delete", "Ctrl+D / Del"),
             ("Crop image", "C, drag the handles; Enter applies, Esc cancels"),
             ("Flip", "H horizontal, Shift+H vertical"),
             ("Reset transform", "Ctrl+T"),
             ("Arrange", "Ctrl+P"),
+            ("Group / Ungroup", "Ctrl+G / Ctrl+Shift+G"),
+            ("Move a group", "Drag its border · dragging an item inside moves just that item, and the border grows to fit"),
+            ("Add to a group", "Move, paste or draw inside its border"),
             ("Bring front / back", "PgUp / PgDn"),
             ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
+            #[cfg(not(target_arch = "wasm32"))]
             ("New / Open / Save", "Ctrl+N / Ctrl+O / Ctrl+S"),
+            #[cfg(target_arch = "wasm32")]
+            ("Open / Save", "Ctrl+O / Ctrl+S (Google Drive or a file) · New: right-click → File"),
             ("Import images / PDF pages", "Ctrl+I (or drag & drop)"),
+            ("Export PDF", "Ctrl+E, drag regions (one page each; Shift snaps) · Enter saves, Esc leaves"),
+            ("Edit export pages", "Drag a page to move it, its edges or corners to resize · Alt+drag draws over it · arrows nudge · Del removes"),
+            #[cfg(not(target_arch = "wasm32"))]
             ("Always on top", "Ctrl+Shift+T"),
             ("Grid", "G show · N / Shift+N spacing · hold Shift while dragging to snap"),
             ("Title an image", "T or F2, or double-click its title bar"),
@@ -3159,10 +4448,17 @@ impl App {
             choice = Some(2);
         }
         match choice {
+            #[cfg(not(target_arch = "wasm32"))]
             Some(0) => {
                 if self.save_board(ctx, false) {
                     self.proceed(ctx);
                 }
+            }
+            // Saving may take a moment (or ask where to save); carry on once it's done.
+            #[cfg(target_arch = "wasm32")]
+            Some(0) => {
+                let then = self.pending.take();
+                self.save_then(ctx, false, then);
             }
             Some(1) => self.proceed(ctx),
             Some(_) => self.pending = None,
@@ -3170,13 +4466,9 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn update_title(&mut self, ctx: &egui::Context) {
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into());
+        let name = self.location.as_ref().map(Location::file_name).unwrap_or_else(|| "Untitled".into());
         let title = format!("{name}{} — RifRef", if self.dirty { "*" } else { "" });
         if title != self.last_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -3187,11 +4479,13 @@ impl App {
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let last = self
-            .path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let last = match &self.location {
+            Some(Location::File(p)) => p.to_string_lossy().into_owned(),
+            None => String::new(),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let last = web_ui::last_board_value(self.location.as_ref());
         storage.set_string(LAST_BOARD_KEY, last);
     }
 
@@ -3216,6 +4510,8 @@ impl eframe::App for App {
         }
         self.handle_dropped(ctx);
         self.handle_shortcuts(ctx);
+        #[cfg(target_arch = "wasm32")]
+        self.web_frame(ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.background))
@@ -3225,6 +4521,9 @@ impl eframe::App for App {
             self.toolbar(ctx);
         }
         self.pdf_dialog(ctx);
+        if self.export_mode {
+            self.export_panel(ctx);
+        }
         self.hud(ctx);
         self.title_editor(ctx);
         self.tag_picker(ctx);
@@ -3315,6 +4614,48 @@ fn draw_pin(painter: &egui::Painter, p: Pos2, color: Color32) {
     painter.circle_filled(p + vec2(-PIN_PX * 0.3, -PIN_PX * 0.3), PIN_PX * 0.3, Color32::from_white_alpha(170));
 }
 
+/// Put `groups` back as they were when a drag started, changing the ones being dragged whole.
+fn place_groups(groups: &mut Vec<Group>, orig: &GroupsAtStart, change: impl Fn(&mut Group)) {
+    // Rebuilt rather than updated: a group whose last item is dragged into another one is gone
+    // for now, but comes back if the item does.
+    groups.clear();
+    for (start, whole) in orig {
+        let mut g = start.clone();
+        if *whole {
+            change(&mut g);
+        }
+        groups.push(g);
+    }
+}
+
+/// The group `it` is in at its current place in a move, having started in `from`: the group it
+/// was moved into, if any, else still `from`. It is in a group when it's mostly inside or when
+/// the pointer (`at`) is. Judged by the borders at the start of the move, as
+/// they grow along with the items. Groups moved whole stay as they are.
+fn group_after_move(
+    it: &Item,
+    at: Option<Pos2>,
+    from: Option<u64>,
+    groups: &GroupsAtStart,
+) -> Option<u64> {
+    let own = groups.iter().find(|(g, _)| Some(g.id) == from);
+    if own.is_some_and(|(g, whole)| *whole || it.mostly_inside(g.rect)) {
+        return from;
+    }
+    groups
+        .iter()
+        .rev()
+        .find(|(g, whole)| !whole && (at.is_some_and(|p| g.rect.contains(p)) || it.mostly_inside(g.rect)))
+        .map(|(g, _)| g.id)
+        .or(from)
+}
+
+/// Group border colour that shows on `background`.
+pub(crate) fn group_color(background: Color32) -> Color32 {
+    let lum = background.r() as u32 + background.g() as u32 + background.b() as u32;
+    Color32::from_gray(if lum > 382 { 110 } else { 150 })
+}
+
 fn swatch(ui: &mut egui::Ui, c: Color32, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
     let p = ui.painter();
@@ -3334,6 +4675,39 @@ fn swatch(ui: &mut egui::Ui, c: Color32, selected: bool) -> egui::Response {
 }
 
 /// Nearest grid point.
+/// The resize (or move) cursor for an edge, corner or the inside of a frame.
+fn crop_grip_cursor(grip: CropGrip) -> CursorIcon {
+    match grip {
+        CropGrip::Edges {
+            left,
+            top,
+            right,
+            bottom,
+        } => match (left || right, top || bottom) {
+            (true, true) if (left && top) || (right && bottom) => CursorIcon::ResizeNwSe,
+            (true, true) => CursorIcon::ResizeNeSw,
+            (true, false) => CursorIcon::ResizeHorizontal,
+            _ => CursorIcon::ResizeVertical,
+        },
+        CropGrip::Slide => CursorIcon::Move,
+    }
+}
+
+/// `name` with the characters file systems reject replaced, for use in a file name.
+fn safe_file_name(name: &str) -> String {
+    let s: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .collect();
+    let s = s.trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() {
+        "pages".into()
+    } else {
+        s
+    }
+}
+
 fn snap(p: Pos2, grid: f32) -> Pos2 {
     pos2((p.x / grid).round() * grid, (p.y / grid).round() * grid)
 }
@@ -3350,14 +4724,12 @@ fn color(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_scene_path(p: &Path) -> bool {
-    p.extension().is_some_and(|e| {
-        scene::OPEN_EXTENSIONS
-            .iter()
-            .any(|x| e.eq_ignore_ascii_case(x))
-    })
+    p.file_name().is_some_and(|n| scene::is_scene_name(&n.to_string_lossy()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn percent_decode(s: &str) -> String {
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
@@ -3389,6 +4761,14 @@ mod tests {
     }
 
     #[test]
+    fn set_names_make_safe_file_names() {
+        assert_eq!(safe_file_name("Handout"), "Handout");
+        assert_eq!(safe_file_name(" A/B: c? "), "A_B_ c_");
+        assert_eq!(safe_file_name("notes..."), "notes");
+        assert_eq!(safe_file_name("  "), "pages");
+    }
+
+    #[test]
     fn grid_labels() {
         assert_eq!(fmt_grid(32.0), "32");
         assert_eq!(fmt_grid(2.5), "2.5");
@@ -3398,5 +4778,273 @@ mod tests {
     fn presets_are_sorted_and_include_default() {
         assert!(GRID_PRESETS.windows(2).all(|w| w[0] < w[1]));
         assert!(GRID_PRESETS.contains(&DEFAULT_GRID));
+    }
+
+    /// An app with no window, 100% zoom, holding a dot-like stroke around each point.
+    fn board(centers: &[Pos2]) -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.smoothing = 0.0;
+        for c in centers {
+            app.commit_stroke(vec![*c - vec2(10.0, 0.0), *c + vec2(10.0, 0.0)]);
+        }
+        (app, ctx)
+    }
+
+    fn drag(app: &mut App, ctx: &egui::Context, path: &[Pos2]) {
+        app.begin_primary_drag(app.w2s(path[0]), Modifiers::NONE);
+        for p in path {
+            app.continue_drag(app.w2s(*p), Modifiers::NONE);
+        }
+        app.end_drag(ctx);
+    }
+
+    fn near(a: Rect, b: Rect) -> bool {
+        a.min.distance(b.min) < 0.01 && a.max.distance(b.max) < 0.01
+    }
+
+    /// Two grouped items at (0, 0) and (200, 100), and a loose one at (600, 0).
+    fn grouped() -> (App, egui::Context, Rect) {
+        let (mut app, ctx) = board(&[pos2(0.0, 0.0), pos2(200.0, 100.0), pos2(600.0, 0.0)]);
+        app.items[0].selected = true;
+        app.items[1].selected = true;
+        app.group_selected(&ctx);
+        app.deselect_all();
+        let r = app.groups[0].rect;
+        (app, ctx, r)
+    }
+
+    #[test]
+    fn dragging_the_border_moves_the_whole_group() {
+        let (mut app, ctx, r) = grouped();
+        let grab = pos2(r.center().x, r.min.y);
+        drag(&mut app, &ctx, &[grab, grab + vec2(30.0, 40.0)]);
+        assert!(near(app.groups[0].rect, r.translate(vec2(30.0, 40.0))));
+        assert!(app.items[0].center.distance(pos2(30.0, 40.0)) < 0.01);
+        assert!(app.items[1].center.distance(pos2(230.0, 140.0)) < 0.01);
+        assert_eq!(app.items[2].center, pos2(600.0, 0.0));
+        app.undo();
+        assert!(near(app.groups[0].rect, r));
+        assert_eq!(app.items[0].center, pos2(0.0, 0.0));
+    }
+
+    #[test]
+    fn moving_an_item_inside_grows_the_border() {
+        let (mut app, ctx, r) = grouped();
+        // Within the border nothing else changes, also right after the group was picked whole.
+        app.click(pos2(r.center().x, r.min.y), Modifiers::NONE);
+        assert!(app.items[0].selected && app.items[1].selected);
+        drag(&mut app, &ctx, &[pos2(0.0, 0.0), pos2(50.0, 20.0)]);
+        assert!(near(app.groups[0].rect, r));
+        assert_eq!(app.items[1].center, pos2(200.0, 100.0));
+        // Past the border it follows the item, but a detour on the way leaves no trace.
+        drag(&mut app, &ctx, &[pos2(50.0, 20.0), pos2(50.0, 900.0), pos2(-300.0, 20.0)]);
+        let grown = app.groups[0].rect;
+        let bounds = app.items[0].world_aabb();
+        assert!((grown.min.x - (bounds.min.x - app.groups[0].pad)).abs() < 0.01);
+        assert!((grown.max.y - r.max.y).abs() < 0.01);
+        assert_eq!(app.items[1].center, pos2(200.0, 100.0));
+        // Coming back doesn't shrink it, until asked to.
+        drag(&mut app, &ctx, &[pos2(-300.0, 20.0), pos2(0.0, 0.0)]);
+        assert!(near(app.groups[0].rect, grown));
+        app.fit_group_borders();
+        assert!(near(app.groups[0].rect, r));
+    }
+
+    #[test]
+    fn items_moved_into_a_group_join_it() {
+        let (mut app, ctx, r) = grouped();
+        let a = Some(app.groups[0].id);
+        // Passing over the group doesn't count, only where the item is dropped.
+        drag(&mut app, &ctx, &[pos2(600.0, 0.0), pos2(100.0, 50.0), pos2(600.0, 300.0)]);
+        assert!(app.items[2].group.is_none() && near(app.groups[0].rect, r));
+        // Dropped across the border, the border grows around it.
+        let edge = pos2(r.max.x - 2.0, 50.0);
+        drag(&mut app, &ctx, &[pos2(600.0, 300.0), edge]);
+        assert_eq!(app.items[2].group, a);
+        assert!(app.groups[0].rect.max.x > r.max.x);
+        app.undo();
+        assert!(app.items[2].group.is_none() && near(app.groups[0].rect, r));
+    }
+
+    #[test]
+    fn items_can_move_from_one_group_to_another() {
+        let (mut app, ctx, r) = grouped();
+        let a = Some(app.groups[0].id);
+        app.commit_stroke(vec![pos2(590.0, 80.0), pos2(610.0, 80.0)]);
+        app.items[2].selected = true;
+        app.items[3].selected = true;
+        app.group_selected(&ctx);
+        app.deselect_all();
+        let (b, rb) = (Some(app.groups[1].id), app.groups[1].rect);
+        // Trying the other group and coming back changes nothing.
+        drag(&mut app, &ctx, &[pos2(600.0, 0.0), pos2(100.0, 50.0), pos2(600.0, 0.0)]);
+        assert!(app.items[2].group == b && near(app.groups[0].rect, r) && near(app.groups[1].rect, rb));
+        drag(&mut app, &ctx, &[pos2(600.0, 0.0), pos2(100.0, 50.0)]);
+        assert!(app.items[2].group == a && near(app.groups[1].rect, rb));
+        // The last item can visit too, though its own group is empty meanwhile.
+        drag(&mut app, &ctx, &[pos2(600.0, 80.0), pos2(100.0, 20.0), pos2(600.0, 80.0)]);
+        assert!(app.items[3].group == b && app.groups.len() == 2);
+        drag(&mut app, &ctx, &[pos2(600.0, 80.0), pos2(100.0, 20.0)]);
+        assert!(app.items[3].group == a && app.groups.len() == 1);
+    }
+
+    #[test]
+    fn a_group_dropped_on_another_stays_itself() {
+        let (mut app, ctx, _) = grouped();
+        app.commit_stroke(vec![pos2(590.0, 40.0), pos2(610.0, 40.0)]);
+        app.items[2].selected = true;
+        app.items[3].selected = true;
+        app.group_selected(&ctx);
+        app.deselect_all();
+        let (b, rb) = (Some(app.groups[1].id), app.groups[1].rect);
+        let grab = pos2(rb.center().x, rb.min.y);
+        drag(&mut app, &ctx, &[grab, grab - vec2(500.0, -20.0)]);
+        assert!(app.items[2].group == b && app.items[3].group == b);
+        assert_eq!(app.groups.len(), 2);
+    }
+
+    #[test]
+    fn drawing_and_pasting_in_a_group_joins_it() {
+        let (mut app, ctx, r) = grouped();
+        let a = Some(app.groups[0].id);
+        app.commit_stroke(vec![pos2(50.0, 50.0), pos2(80.0, 60.0)]);
+        app.commit_stroke(vec![pos2(500.0, 500.0), pos2(520.0, 500.0)]);
+        assert!(app.items[3].group == a && app.items[4].group.is_none());
+        assert!(near(app.groups[0].rect, r));
+        let texture = ctx.load_texture("t", egui::ColorImage::filled([2, 2], Color32::WHITE), Default::default());
+        let asset = Arc::new(ImageAsset { bytes: Arc::new(vec![]), texture, size: vec2(900.0, 700.0) });
+        // Even an image much bigger than the group.
+        app.place_batch(vec![asset.clone()], pos2(100.0, 50.0), Layout::Row);
+        assert_eq!(app.items[5].group, a);
+        assert!(app.groups[0].rect.contains_rect(app.items[5].world_aabb()));
+        app.place_batch(vec![asset], pos2(3000.0, 50.0), Layout::Row);
+        assert!(app.items[6].group.is_none());
+        // The same image dragged in: the pointer decides.
+        app.items[5].group = None;
+        app.items[5].center = pos2(1500.0, 50.0);
+        app.groups[0].rect = r;
+        app.deselect_all();
+        drag(&mut app, &ctx, &[pos2(1100.0, 50.0), pos2(150.0, 50.0)]);
+        assert_eq!(app.items[5].group, a);
+    }
+
+    #[test]
+    fn a_lone_item_still_moves_within_its_border() {
+        let (mut app, ctx, r) = grouped();
+        app.items[1].selected = true;
+        app.delete_selected();
+        drag(&mut app, &ctx, &[pos2(0.0, 0.0), pos2(100.0, 50.0)]);
+        assert!(near(app.groups[0].rect, r));
+        app.items[0].selected = true;
+        app.delete_selected();
+        assert!(app.groups.is_empty());
+    }
+
+    #[test]
+    fn scaling_and_rotating_a_group_takes_its_border_along() {
+        let (mut app, ctx, r) = grouped();
+        app.click(pos2(r.center().x, r.min.y), Modifiers::NONE);
+        drag(&mut app, &ctx, &[r.max, r.min + r.size() * 2.0]);
+        assert!(near(app.groups[0].rect, Rect::from_min_size(r.min, r.size() * 2.0)));
+        app.undo();
+        let g = app.groups[0].clone();
+        assert!(near(g.rect, r) && g.pad == GROUP_PAD_PX);
+        app.select_all();
+        app.flip(true);
+        app.tidy_groups();
+        assert!(near(app.groups[0].rect, r));
+    }
+
+    #[test]
+    fn quarter_turns_go_around_the_selection_center() {
+        let (mut app, _ctx, r) = grouped();
+        // One item turns in place.
+        app.items[2].selected = true;
+        app.rotate_quarter(true);
+        assert!(app.items[2].center.distance(pos2(600.0, 0.0)) < 0.01);
+        assert!((app.items[2].rotation - FRAC_PI_2).abs() < 1e-5);
+        app.rotate_quarter(false);
+        assert!(app.items[2].rotation.abs() < 1e-5);
+        // A whole group turns with its border: the item at the top left ends up at the top right.
+        app.deselect_all();
+        app.set_group_selected(0, true);
+        app.rotate_quarter(true);
+        let g = app.groups[0].rect;
+        assert!(g.center().distance(r.center()) < 0.01);
+        assert!((g.size() - vec2(r.height(), r.width())).length() < 0.01);
+        assert!(app.items[0].center.distance(r.center() + vec2(50.0, -100.0)) < 0.01);
+        // Four turns are back at the start, and each one can be undone.
+        for _ in 0..3 {
+            app.rotate_quarter(true);
+        }
+        assert!(near(app.groups[0].rect, r) && app.items[0].center.distance(Pos2::ZERO) < 0.01);
+        assert!(app.items[0].rotation.abs() < 1e-5);
+        app.undo();
+        assert!((app.groups[0].rect.width() - r.height()).abs() < 0.01);
+        // Nothing selected: nothing to undo either.
+        app.deselect_all();
+        let n = app.undo.len();
+        app.rotate_quarter(true);
+        assert_eq!(app.undo.len(), n);
+    }
+
+    #[test]
+    fn grouping_merges_and_splits() {
+        let (mut app, ctx, r) = grouped();
+        // The whole group plus a loose item: one bigger group.
+        app.select_all();
+        app.group_selected(&ctx);
+        assert_eq!(app.groups.len(), 1);
+        assert!(app.groups[0].rect.contains_rect(r));
+        assert!(app.items.iter().all(|it| it.group == Some(app.groups[0].id)));
+        // A copy gets a group of its own.
+        app.duplicate();
+        app.tidy_groups();
+        assert_eq!(app.groups.len(), 2);
+        assert_eq!(app.items.iter().filter(|it| it.group == Some(app.groups[1].id)).count(), 3);
+        // Taking an item out shrinks the border to the rest.
+        app.deselect_all();
+        app.items[2].selected = true;
+        app.leave_groups();
+        assert!(app.items[2].group.is_none() && near(app.groups[0].rect, r));
+        app.select_all();
+        app.ungroup_selected();
+        assert!(app.groups.is_empty() && app.items.iter().all(|it| it.group.is_none()));
+    }
+
+    #[test]
+    fn arranging_keeps_groups_together() {
+        let (mut app, _ctx, r) = grouped();
+        let gap = app.items[1].center - app.items[0].center;
+        app.arrange();
+        app.tidy_groups();
+        assert!((app.items[1].center - app.items[0].center - gap).length() < 0.01);
+        assert!((app.groups[0].rect.size() - r.size()).length() < 0.01);
+        assert!(!app.groups[0].rect.intersects(app.items[2].world_aabb()));
+    }
+
+    #[test]
+    fn erased_strokes_stay_in_their_group() {
+        let (mut app, _ctx, _) = grouped();
+        app.commit_stroke((0..20).map(|i| pos2(i as f32 * 10.0, 50.0)).collect());
+        app.items[3].group = app.items[0].group;
+        assert!(app.erase_at(pos2(100.0, 50.0), 8.0));
+        assert_eq!(app.items.len(), 5);
+        assert!(app.items[3].group == app.items[0].group && app.items[4].group == app.items[0].group);
+    }
+
+    #[test]
+    fn groups_are_saved_with_the_board() {
+        let (mut app, ctx, _) = grouped();
+        app.groups[0].rect = app.groups[0].rect.expand(40.0);
+        let r = app.groups[0].rect;
+        let bytes = scene::to_bytes(&app.build_scene()).unwrap();
+        let (scene, _) = scene::from_bytes(&bytes).unwrap();
+        app.apply_scene(&ctx, Location::File("a.rifref".into()), scene, Vec::new());
+        assert_eq!(app.groups.len(), 1);
+        assert!(near(app.groups[0].rect, r) && app.groups[0].pad == GROUP_PAD_PX);
+        let id = Some(app.groups[0].id);
+        assert!(app.items[0].group == id && app.items[1].group == id && app.items[2].group.is_none());
     }
 }

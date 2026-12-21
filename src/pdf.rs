@@ -1,6 +1,7 @@
 //! PDF support: rasterizing pages (pure-Rust `hayro`) and the page-picker dialog.
 
 use std::panic::AssertUnwindSafe;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -28,8 +29,9 @@ pub const DPI_CHOICES: [(u32, &str); 4] = [
     (300, "Print (300 dpi)"),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_pdf_path(p: &std::path::Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    p.file_name().is_some_and(|n| is_pdf_name(&n.to_string_lossy()))
 }
 
 fn parse(data: &Arc<Vec<u8>>) -> Result<Pdf, String> {
@@ -41,105 +43,185 @@ fn parse(data: &Arc<Vec<u8>>) -> Result<Pdf, String> {
 
 type Rgba = (usize, usize, Vec<u8>);
 
-/// Render `pages` on several threads. `scale_for(width_pt, height_pt)` picks the scale for each
-/// page; `on_page(position, page_index, result)` is called as soon as a page is done.
-fn render_parallel(
-    data: &Arc<Vec<u8>>,
-    pages: &[usize],
-    cancel: &AtomicBool,
-    scale_for: impl Fn(f32, f32) -> f32 + Sync,
-    on_page: impl Fn(usize, usize, Result<Rgba, String>) + Sync,
+/// Rasterize one page of a parsed document.
+fn render_page<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    index: usize,
+    scale_for: &impl Fn(f32, f32) -> f32,
+) -> Result<Rgba, String> {
+    let Some(page) = pdf.pages().get(index) else {
+        return Err("page out of range".to_string());
+    };
+    let (w, h) = page.render_dimensions();
+    let scale = scale_for(w, h);
+    let pixmap_settings = PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: WHITE,
+    };
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        render(
+            page,
+            cache,
+            settings,
+            &RenderSettings::default(),
+            &pixmap_settings,
+        )
+    }))
+    .map_err(|_| "the PDF renderer crashed on this page".to_string())
+    .map(|pix| {
+        // Opaque white background, so premultiplied == straight alpha.
+        (
+            pix.width() as usize,
+            pix.height() as usize,
+            pix.data_as_u8_slice().to_vec(),
+        )
+    })
+}
+
+/// Render `pages` in the background (on several threads on the desktop, page by page on the
+/// web). `scale_for(width_pt, height_pt)` picks the scale for each page;
+/// `on_page(position, page_index, result)` is called as soon as a page is done, and `done`
+/// once all pages are (or rendering was cancelled).
+#[cfg(not(target_arch = "wasm32"))]
+fn render_pages(
+    data: Arc<Vec<u8>>,
+    pages: Vec<usize>,
+    cancel: Arc<AtomicBool>,
+    scale_for: impl Fn(f32, f32) -> f32 + Send + Sync + 'static,
+    on_page: impl Fn(usize, usize, Result<Rgba, String>) + Send + Sync + 'static,
+    done: impl FnOnce() + Send + 'static,
 ) {
-    let threads = std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .min(pages.len())
-        .max(1);
-    std::thread::scope(|s| {
-        for t in 0..threads {
-            let (scale_for, on_page) = (&scale_for, &on_page);
-            s.spawn(move || {
-                let mine = pages.iter().copied().enumerate().skip(t).step_by(threads);
-                // Each worker parses its own copy: hayro documents are not shareable across threads.
-                let pdf = match parse(data) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        for (pos, index) in mine {
-                            on_page(pos, index, Err(e.clone()));
-                        }
-                        return;
-                    }
-                };
-                let cache = RenderCache::new();
-                let settings = InterpreterSettings::default();
-                for (pos, index) in mine {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let result = match pdf.pages().get(index) {
-                        None => Err("page out of range".to_string()),
-                        Some(page) => {
-                            let (w, h) = page.render_dimensions();
-                            let scale = scale_for(w, h);
-                            let pixmap_settings = PixmapSettings {
-                                x_scale: scale,
-                                y_scale: scale,
-                                bg_color: WHITE,
-                            };
-                            std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                render(
-                                    page,
-                                    &cache,
-                                    &settings,
-                                    &RenderSettings::default(),
-                                    &pixmap_settings,
-                                )
-                            }))
-                            .map_err(|_| "the PDF renderer crashed on this page".to_string())
-                            .map(|pix| {
-                                // Opaque white background, so premultiplied == straight alpha.
-                                (
-                                    pix.width() as usize,
-                                    pix.height() as usize,
-                                    pix.data_as_u8_slice().to_vec(),
-                                )
-                            })
+    std::thread::spawn(move || {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .min(pages.len())
+            .max(1);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (data, pages, cancel) = (&data, &pages, &cancel);
+                let (scale_for, on_page) = (&scale_for, &on_page);
+                s.spawn(move || {
+                    let mine = pages.iter().copied().enumerate().skip(t).step_by(threads);
+                    // Each worker parses its own copy: hayro documents are not shareable across
+                    // threads.
+                    let pdf = match parse(data) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            for (pos, index) in mine {
+                                on_page(pos, index, Err(e.clone()));
+                            }
+                            return;
                         }
                     };
-                    on_page(pos, index, result);
+                    let cache = RenderCache::new();
+                    let settings = InterpreterSettings::default();
+                    for (pos, index) in mine {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        on_page(
+                            pos,
+                            index,
+                            render_page(&pdf, &cache, &settings, index, scale_for),
+                        );
+                    }
+                });
+            }
+        });
+        done();
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn render_pages(
+    data: Arc<Vec<u8>>,
+    pages: Vec<usize>,
+    cancel: Arc<AtomicBool>,
+    scale_for: impl Fn(f32, f32) -> f32 + 'static,
+    on_page: impl Fn(usize, usize, Result<Rgba, String>) + 'static,
+    done: impl FnOnce() + 'static,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match parse(&data) {
+            Err(e) => {
+                for (pos, &index) in pages.iter().enumerate() {
+                    on_page(pos, index, Err(e.clone()));
                 }
-            });
+            }
+            Ok(pdf) => {
+                let cache = RenderCache::new();
+                let settings = InterpreterSettings::default();
+                for (pos, &index) in pages.iter().enumerate() {
+                    // Let the page repaint (and the user cancel) between pages.
+                    crate::task::yield_now().await;
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    on_page(
+                        pos,
+                        index,
+                        render_page(&pdf, &cache, &settings, index, &scale_for),
+                    );
+                }
+            }
+        }
+        done();
+    });
+}
+
+/// Is this file name a PDF's?
+pub fn is_pdf_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Read and parse a PDF in the background; replies with `LoadMsg::PdfOpened`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open(path: PathBuf, at: Pos2, tx: Sender<LoadMsg>, ctx: egui::Context) {
+    crate::task::spawn(move || {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PDF".into());
+        match std::fs::read(&path) {
+            Ok(bytes) => open_bytes(name, bytes, at, tx, ctx),
+            Err(e) => {
+                let _ = tx.send(LoadMsg::Error(format!("{}: {e}", path.display())));
+                ctx.request_repaint();
+            }
         }
     });
 }
 
-/// Read and parse a PDF in the background; replies with `LoadMsg::PdfOpened`.
-pub fn open(path: PathBuf, at: Pos2, tx: Sender<LoadMsg>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        let result = std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let data = Arc::new(bytes);
-                let pages = parse(&data)?
-                    .pages()
-                    .iter()
-                    .map(|p| {
-                        let (w, h) = p.render_dimensions();
-                        vec2(w, h)
-                    })
-                    .collect::<Vec<_>>();
-                if pages.is_empty() {
-                    return Err("the PDF has no pages".to_string());
-                }
-                Ok((data, pages))
-            });
+/// Parse a PDF's bytes in the background; replies with `LoadMsg::PdfOpened`.
+pub fn open_bytes(name: String, bytes: Vec<u8>, at: Pos2, tx: Sender<LoadMsg>, ctx: egui::Context) {
+    crate::task::spawn(move || {
+        let data = Arc::new(bytes);
+        let result = parse(&data).and_then(|pdf| {
+            let pages = pdf
+                .pages()
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    vec2(w, h)
+                })
+                .collect::<Vec<_>>();
+            if pages.is_empty() {
+                return Err("the PDF has no pages".to_string());
+            }
+            Ok(pages)
+        });
         let msg = match result {
-            Ok((data, pages)) => LoadMsg::PdfOpened {
-                path,
+            Ok(pages) => LoadMsg::PdfOpened {
+                name,
                 data,
                 pages,
                 at,
             },
-            Err(e) => LoadMsg::Error(format!("{}: {e}", path.display())),
+            Err(e) => LoadMsg::Error(format!("{name}: {e}")),
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -155,27 +237,30 @@ pub fn thumbnails(
     tx: Sender<LoadMsg>,
     ctx: egui::Context,
 ) {
-    std::thread::spawn(move || {
-        let pages: Vec<usize> = (0..count).collect();
-        let tx = Mutex::new(tx);
-        let ppp = ctx.pixels_per_point();
-        render_parallel(
-            &data,
-            &pages,
-            &cancel,
-            |w, h| (THUMB_W / w).min(THUMB_H / h) * ppp,
-            |_, page, result| {
-                if let Ok((w, h, rgba)) = result {
-                    let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                    let _ = tx.lock().unwrap().send(LoadMsg::PdfThumb { doc, page, image });
-                    ctx.request_repaint();
-                }
-            },
-        );
-    });
+    let pages: Vec<usize> = (0..count).collect();
+    let ppp = ctx.pixels_per_point();
+    let tx = Mutex::new(tx);
+    render_pages(
+        data,
+        pages,
+        cancel,
+        move |w, h| (THUMB_W / w).min(THUMB_H / h) * ppp,
+        move |_, page, result| {
+            if let Ok((w, h, rgba)) = result {
+                let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let _ = tx
+                    .lock()
+                    .unwrap()
+                    .send(LoadMsg::PdfThumb { doc, page, image });
+                ctx.request_repaint();
+            }
+        },
+        || {},
+    );
 }
 
 /// Render the chosen pages at `dpi` and send them to the board as regular images.
+#[allow(clippy::too_many_arguments)]
 pub fn import(
     name: String,
     data: Arc<Vec<u8>>,
@@ -186,37 +271,40 @@ pub fn import(
     tx: Sender<LoadMsg>,
     ctx: egui::Context,
 ) {
-    std::thread::spawn(move || {
-        let results: Mutex<Vec<Option<Result<loader::Decoded, String>>>> =
-            Mutex::new((0..pages.len()).map(|_| None).collect());
-        let base = dpi as f32 / 72.0;
-        render_parallel(
-            &data,
-            &pages,
-            &AtomicBool::new(false),
-            |w, h| base.min(MAX_RENDER_SIDE / w.max(h)),
-            |pos, _, result| {
-                let decoded = result.and_then(|(w, h, rgba)| loader::from_rgba(w, h, rgba, max_side));
-                results.lock().unwrap()[pos] = Some(decoded);
-            },
-        );
-        let mut images = Vec::new();
-        let mut errors = Vec::new();
-        for (r, page) in results.into_inner().unwrap().into_iter().zip(&pages) {
-            match r {
-                Some(Ok(d)) => images.push(d),
-                Some(Err(e)) => errors.push(format!("{name} page {}: {e}", page + 1)),
-                None => errors.push(format!("{name} page {}: not rendered", page + 1)),
+    type Slots = Vec<Option<Result<loader::Decoded, String>>>;
+    let results: Arc<Mutex<Slots>> = Arc::new(Mutex::new((0..pages.len()).map(|_| None).collect()));
+    let base = dpi as f32 / 72.0;
+    let slots = results.clone();
+    let page_list = pages.clone();
+    render_pages(
+        data,
+        pages,
+        Arc::new(AtomicBool::new(false)),
+        move |w, h| base.min(MAX_RENDER_SIDE / w.max(h)),
+        move |pos, _, result| {
+            let decoded = result.and_then(|(w, h, rgba)| loader::from_rgba(w, h, rgba, max_side));
+            slots.lock().unwrap()[pos] = Some(decoded);
+        },
+        move || {
+            let mut images = Vec::new();
+            let mut errors = Vec::new();
+            let results = std::mem::take(&mut *results.lock().unwrap());
+            for (r, page) in results.into_iter().zip(&page_list) {
+                match r {
+                    Some(Ok(d)) => images.push(d),
+                    Some(Err(e)) => errors.push(format!("{name} page {}: {e}", page + 1)),
+                    None => errors.push(format!("{name} page {}: not rendered", page + 1)),
+                }
             }
-        }
-        let _ = tx.send(LoadMsg::Images {
-            images,
-            at,
-            errors,
-            layout: Layout::Grid,
-        });
-        ctx.request_repaint();
-    });
+            let _ = tx.send(LoadMsg::Images {
+                images,
+                at,
+                errors,
+                layout: Layout::Grid,
+            });
+            ctx.request_repaint();
+        },
+    );
 }
 
 /// Parse "1-3, 5, 8-" (1-based, open-ended ranges allowed) into a selection mask.
@@ -299,7 +387,7 @@ impl Drop for ImportDialog {
 impl ImportDialog {
     pub fn new(
         doc: u64,
-        path: &std::path::Path,
+        name: String,
         data: Arc<Vec<u8>>,
         page_sizes: Vec<egui::Vec2>,
         at: Pos2,
@@ -310,10 +398,7 @@ impl ImportDialog {
         let cancel = Arc::new(AtomicBool::new(false));
         let dialog = Self {
             doc,
-            name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "PDF".into()),
+            name,
             data,
             at,
             thumbs: vec![None; n],

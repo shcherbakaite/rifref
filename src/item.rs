@@ -51,6 +51,32 @@ pub struct Item {
     /// Which edge of the item the title bar is attached to, in local coordinates (see
     /// `EDGE_NORMALS`). Chosen when the title is first set: the edge that was on top then.
     pub title_edge: u8,
+    /// The group this item belongs to (a `Group::id`), if any.
+    pub group: Option<u64>,
+}
+
+/// A set of items that share a border on the board. Members point to it with `Item::group`.
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub id: u64,
+    /// The border (world). It grows to stay around its members but never shrinks on its own.
+    pub rect: Rect,
+    /// Room kept between the members and the border, in board pixels.
+    pub pad: f32,
+    /// Picked by its border: the group moves as a whole.
+    pub selected: bool,
+}
+
+impl Group {
+    /// Grow the border to fit content with bounds `content`.
+    pub fn grow(&mut self, content: Rect) {
+        self.rect = self.rect.union(content.expand(self.pad));
+    }
+
+    /// Whether `w` is on the border, give or take `tol` (world units).
+    pub fn hit_border(&self, w: Pos2, tol: f32) -> bool {
+        self.rect.expand(tol).contains(w) && !self.rect.shrink(tol).contains(w)
+    }
 }
 
 /// Outward normals of the local edges: top, right, bottom, left.
@@ -146,6 +172,7 @@ impl Item {
             title: String::new(),
             tag: None,
             title_edge: 0,
+            group: None,
         }
     }
 
@@ -229,6 +256,30 @@ impl Item {
     /// Where a pin at content point `p` sits on the board; kept on the visible part of the item.
     pub fn pin_world(&self, p: Pos2) -> Pos2 {
         self.content_to_world(self.clamp_content(p))
+    }
+
+    /// Whether at least half of the item lies inside `r`: of a stroke's line, or of an image's
+    /// bounds. So a loop drawn around `r` isn't inside it, however centered.
+    pub fn mostly_inside(&self, r: Rect) -> bool {
+        let b = self.world_aabb();
+        if !b.intersects(r) {
+            return false;
+        }
+        let Content::Stroke(s) = &self.content else {
+            return b.intersect(r).area() >= b.area() * 0.5;
+        };
+        let pts: Vec<Pos2> = s.points.iter().map(|p| self.local_to_world(p.to_vec2())).collect();
+        let (mut total, mut inside) = (0.0, 0.0);
+        for w in pts.windows(2) {
+            let len = w[0].distance(w[1]);
+            total += len;
+            inside += len * clipped_fraction(w[0], w[1], r);
+        }
+        if total > 0.0 {
+            inside >= total * 0.5
+        } else {
+            r.contains(b.center())
+        }
     }
 
     pub fn is_stroke(&self) -> bool {
@@ -330,6 +381,23 @@ impl Item {
     }
 }
 
+/// How much of the segment `a`-`b` lies inside `r`, 0..=1.
+fn clipped_fraction(a: Pos2, b: Pos2, r: Rect) -> f32 {
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, d, lo, hi) in [(a.x, b.x - a.x, r.min.x, r.max.x), (a.y, b.y - a.y, r.min.y, r.max.y)] {
+        if d == 0.0 {
+            if p < lo || p > hi {
+                return 0.0;
+            }
+        } else {
+            let (u, v) = ((lo - p) / d, (hi - p) / d);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+    }
+    (t1 - t0).max(0.0)
+}
+
 pub fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let len2 = ab.length_sq();
@@ -416,6 +484,34 @@ mod tests {
         it.set_crop_px(&cropped, full, Rect::from_min_size(Pos2::ZERO, full), true);
         assert!(it.center.distance(orig.center) < 1e-3);
         assert_eq!(it.crop, FULL_CROP);
+    }
+
+    #[test]
+    fn group_border_grows_and_is_hit_only_near_its_edge() {
+        let mut g = Group { id: 1, rect: Rect::NOTHING, pad: 10.0, selected: false };
+        g.grow(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0)));
+        assert_eq!(g.rect, Rect::from_min_max(pos2(-10.0, -10.0), pos2(110.0, 60.0)));
+        let before = g.rect;
+        g.grow(Rect::from_min_max(pos2(40.0, 20.0), pos2(60.0, 30.0)));
+        assert_eq!(g.rect, before);
+        assert!(g.hit_border(pos2(112.0, 30.0), 5.0) && g.hit_border(pos2(50.0, -7.0), 5.0));
+        assert!(!g.hit_border(pos2(50.0, 25.0), 5.0) && !g.hit_border(pos2(120.0, 30.0), 5.0));
+    }
+
+    #[test]
+    fn strokes_are_inside_by_length() {
+        let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        let inside = |pts: &[Pos2]| {
+            let (center, size, local) = stroke_geometry(pts, 2.0);
+            let s = StrokeData { points: Arc::new(local), color: Color32::WHITE, width: 2.0 };
+            Item::new(1, Content::Stroke(s), center, size).mostly_inside(r)
+        };
+        assert!(inside(&[pos2(50.0, 50.0)]) && !inside(&[pos2(150.0, 50.0)]));
+        assert!(inside(&[pos2(20.0, 50.0), pos2(150.0, 50.0)]));
+        assert!(!inside(&[pos2(80.0, 50.0), pos2(150.0, 50.0)]));
+        // A box around the whole area is centered on it but not inside.
+        let (a, b) = (-10.0, 110.0);
+        assert!(!inside(&[pos2(a, a), pos2(b, a), pos2(b, b), pos2(a, b), pos2(a, a)]));
     }
 
     #[test]

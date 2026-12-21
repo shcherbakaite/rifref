@@ -1,6 +1,7 @@
 //! Background image decoding so the UI never freezes on large files.
 
 use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use eframe::egui::{self, ColorImage, Pos2};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 
-use crate::scene::SceneFile;
+use crate::scene::{Location, SceneFile};
+use crate::task;
 
 pub struct Decoded {
     pub bytes: Arc<Vec<u8>>,
@@ -31,7 +33,8 @@ pub enum LoadMsg {
         layout: Layout,
     },
     PdfOpened {
-        path: PathBuf,
+        /// File name, for the dialog title and error messages.
+        name: String,
         data: Arc<Vec<u8>>,
         /// Page sizes in points.
         pages: Vec<egui::Vec2>,
@@ -43,10 +46,12 @@ pub enum LoadMsg {
         image: ColorImage,
     },
     Scene {
-        path: PathBuf,
+        location: Location,
         scene: SceneFile,
         images: Vec<Option<Decoded>>,
     },
+    /// A PDF export finished: the status message, or the error.
+    Exported(Result<String, String>),
     Error(String),
 }
 
@@ -105,45 +110,44 @@ pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>, max_side: usize) ->
     })
 }
 
-/// Decode several byte buffers in parallel, preserving order.
-fn decode_all(inputs: Vec<Result<Vec<u8>, String>>, max_side: usize) -> Vec<Result<Decoded, String>> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = inputs
-            .into_iter()
-            .map(|input| s.spawn(move || input.and_then(|b| decode(b, max_side))))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("decoder panicked".into())))
-            .collect()
-    })
-}
-
-fn finish_images(
-    tx: &Sender<LoadMsg>,
-    ctx: &egui::Context,
-    labels: Vec<String>,
-    inputs: Vec<Result<Vec<u8>, String>>,
+/// Decode named byte buffers in the background (in parallel on the desktop) and send the
+/// results to the board as one batch.
+pub fn load_named(
+    inputs: Vec<(String, Result<Vec<u8>, String>)>,
     at: Pos2,
     max_side: usize,
+    tx: Sender<LoadMsg>,
+    ctx: egui::Context,
 ) {
-    let mut images = Vec::new();
-    let mut errors = Vec::new();
-    for (label, r) in labels.into_iter().zip(decode_all(inputs, max_side)) {
-        match r {
-            Ok(d) => images.push(d),
-            Err(e) => errors.push(format!("{label}: {e}")),
-        }
-    }
-    let _ = tx.send(LoadMsg::Images {
-        images,
-        at,
-        errors,
-        layout: Layout::Row,
-    });
-    ctx.request_repaint();
+    let (labels, inputs): (Vec<String>, Vec<_>) = inputs.into_iter().unzip();
+    let jobs: Vec<task::Job<Result<Decoded, String>>> = inputs
+        .into_iter()
+        .map(|input| -> task::Job<_> { Box::new(move || input.and_then(|b| decode(b, max_side))) })
+        .collect();
+    task::run_jobs(
+        jobs,
+        || Err("decoder panicked".into()),
+        move |results| {
+            let mut images = Vec::new();
+            let mut errors = Vec::new();
+            for (label, r) in labels.into_iter().zip(results) {
+                match r {
+                    Ok(d) => images.push(d),
+                    Err(e) => errors.push(format!("{label}: {e}")),
+                }
+            }
+            let _ = tx.send(LoadMsg::Images {
+                images,
+                at,
+                errors,
+                layout: Layout::Row,
+            });
+            ctx.request_repaint();
+        },
+    );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_files(
     paths: Vec<PathBuf>,
     at: Pos2,
@@ -151,17 +155,22 @@ pub fn load_files(
     tx: Sender<LoadMsg>,
     ctx: egui::Context,
 ) {
-    std::thread::spawn(move || {
-        let labels = paths.iter().map(|p| p.display().to_string()).collect();
+    task::spawn(move || {
         let inputs = paths
             .iter()
-            .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
+            .map(|p| {
+                (
+                    p.display().to_string(),
+                    std::fs::read(p).map_err(|e| e.to_string()),
+                )
+            })
             .collect();
-        finish_images(&tx, &ctx, labels, inputs, at, max_side);
+        load_named(inputs, at, max_side, tx, ctx);
     });
 }
 
 /// A raw RGBA clipboard image.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_rgba(
     width: usize,
     height: usize,
@@ -171,7 +180,7 @@ pub fn load_rgba(
     tx: Sender<LoadMsg>,
     ctx: egui::Context,
 ) {
-    std::thread::spawn(move || {
+    task::spawn(move || {
         let (images, errors) = match from_rgba(width, height, rgba, max_side) {
             Ok(d) => (vec![d], vec![]),
             Err(e) => (vec![], vec![format!("clipboard: {e}")]),
@@ -186,23 +195,56 @@ pub fn load_rgba(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_scene(path: PathBuf, max_side: usize, tx: Sender<LoadMsg>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        let msg = match crate::scene::read(&path) {
-            Ok((scene, blobs)) => {
-                let images = decode_all(blobs.into_iter().map(Ok).collect(), max_side)
-                    .into_iter()
-                    .map(Result::ok)
-                    .collect();
-                LoadMsg::Scene {
-                    path,
+    task::spawn(move || match std::fs::read(&path) {
+        Ok(bytes) => load_scene_bytes(Location::File(path), bytes, max_side, tx, ctx),
+        Err(e) => {
+            let _ = tx.send(LoadMsg::Error(format!(
+                "Could not open {}: {e}",
+                path.display()
+            )));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Parse a board file and decode its images in the background.
+pub fn load_scene_bytes(
+    location: Location,
+    bytes: Vec<u8>,
+    max_side: usize,
+    tx: Sender<LoadMsg>,
+    ctx: egui::Context,
+) {
+    task::spawn(move || {
+        let (scene, blobs) = match crate::scene::from_bytes(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(LoadMsg::Error(format!(
+                    "Could not open {}: {e}",
+                    location.file_name()
+                )));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        drop(bytes);
+        let jobs: Vec<task::Job<Option<Decoded>>> = blobs
+            .into_iter()
+            .map(|b| -> task::Job<_> { Box::new(move || decode(b, max_side).ok()) })
+            .collect();
+        task::run_jobs(
+            jobs,
+            || None,
+            move |images| {
+                let _ = tx.send(LoadMsg::Scene {
+                    location,
                     scene,
                     images,
-                }
-            }
-            Err(e) => LoadMsg::Error(format!("Could not open {}: {e}", path.display())),
-        };
-        let _ = tx.send(msg);
-        ctx.request_repaint();
+                });
+                ctx.request_repaint();
+            },
+        );
     });
 }

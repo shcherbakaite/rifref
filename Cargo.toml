@@ -6,16 +6,31 @@ description = "A PureRef-like reference board: images, PDF pages, sketches and i
 
 [dependencies]
 eframe = { version = "0.33", features = ["persistence"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga", "rayon"] }
-rfd = "0.15"
-arboard = { version = "3.6", features = ["wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 hayro = "0.8"
+ab_glyph = "0.2"
+miniz_oxide = "0.8"
+
+# Desktop only: native file dialogs, the system clipboard and multi-threaded decoding.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["rayon"] }
+rfd = "0.15"
+arboard = { version = "3.6", features = ["wayland-data-control"] }
+
+# Web only (WebGL build, see index.html and web/rifref.js).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement"] }
+log = "0.4"
 
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.release]
 opt-level = 3
+

@@ -16,9 +16,19 @@ them, sketch over them, and connect them with titled cards and links like an inv
   Shift+clicking a range, or typing ranges like `1-3, 7, 10-`, and pick a render resolution
   (72–300 dpi). Rendering uses [hayro](https://github.com/LaurenzV/hayro), a pure-Rust renderer, so
   there are no system libraries to install.
-- **Transform.** Move, scale and rotate (Shift snaps to 15°), flip, reset, bring to front or send
-  to back. Ctrl+P packs the selection into a tidy block, and "normalize" gives the selected images
-  the same height.
+- **Transform.** Move, scale and rotate (Shift snaps to 15°, R turns by 90°), flip, reset, bring to
+  front or send to back. Ctrl+P packs the selection into a tidy block, and "normalize" gives the
+  selected images the same height.
+- **Groups.** Select images and drawings and press Ctrl+G to put a border around them.
+  - Drag the border to move the whole group. Clicking it selects the group, with handles to scale
+    and rotate it.
+  - Drag an item inside to move just that item. The border grows when the item is pushed past it,
+    and only shrinks again with "Fit group border" in the right-click menu.
+  - Ctrl+Shift+G dissolves a group, and "Remove from group" takes out just the selected items.
+  - Anything you paste, drop or draw inside a group, or move into it, joins it. Strokes and
+    moved items count as inside when at least half of them is; a single moved item also joins
+    when the pointer is inside.
+  - Copies of a group are groups too, and Ctrl+P keeps groups together.
 - **Crop like Word.** Press C, then drag the edge or corner handles, or drag inside the frame to
   slide the picture. Enter applies the crop and Esc cancels. Crops are non-destructive.
 - **Sketching.**
@@ -42,6 +52,24 @@ them, sketch over them, and connect them with titled cards and links like an inv
   - Holding Shift snaps moves, scale handles and crop edges to the grid.
   - With Shift, the pen draws 0°/45°/90° segments between grid points. The last segment stays
     "live", so you can change direction mid-stroke.
+- **PDF export by region.** Press Ctrl+E (or the PDF button), then drag rectangles on the board;
+  each region becomes one page. "Add selection" and "Add whole board" add a region for you.
+  - Pages are grouped into named **sets**, each exported as its own PDF with its own paper,
+    margin and image options. Create, duplicate, rename and delete sets from the export panel;
+    "Export all sets…" writes one PDF per set into a folder. Sets are saved with the board.
+  - Click a page to select it, drag it to move it, or drag its edges and corners to resize it
+    (Shift snaps to the grid; Alt+drag draws a new page on top of an existing one). Arrow keys
+    nudge the selected page (Shift: a grid step), and Del removes it. The panel lists the pages
+    in order, with buttons to reorder or remove them, exact X/Y/width/height fields, "Fit to
+    selection" and "Snap to grid".
+  - Pages either fit their region (a board pixel prints at 1/96 inch) or use A4, A3 or US Letter,
+    turned to match the region, with an optional margin.
+  - Strokes, links, pins, card outlines and titles are vectors, so they stay sharp at any zoom.
+    Titles are drawn as glyph outlines, so no fonts are embedded.
+  - Images keep their crop and are capped at 150, 300 or 600 dpi on the page (or kept at full
+    resolution). Photos are stored as JPEG and other images losslessly.
+  - The background colour can be left out for printing, and links (with their pins) can be
+    left out too, and so can group borders.
 - **Boards.**
   - Everything is saved in a single `.rifref` file, a JSON document with the images embedded.
   - The last board reopens on start, and unsaved changes are guarded.
@@ -70,6 +98,65 @@ Running the tests:
 cargo test
 ```
 
+## Web version
+
+The same app also runs in the browser, drawn with egui's WebGL backend, and can be hosted for
+free on GitHub Pages. Boards are saved to your Google Drive, or downloaded as `.rifref` files
+that the desktop app opens too (and the other way round).
+
+How it differs from the desktop app:
+
+- **Open / Save** (Ctrl+O / Ctrl+S) offer Google Drive or a file on your computer. Boards saved
+  to Drive go into a "RifRef" folder. RifRef only asks for access to the files it creates itself
+  (the `drive.file` scope), so a board that got into Drive some other way (say, synced from the
+  desktop) is opened with "Open a file from this computer" instead.
+- After a reload, the last Drive board is offered on the empty board. Leaving the page with
+  unsaved changes asks first.
+- **New board** is in the right-click menu (File → New): browsers keep Ctrl+N for themselves.
+- **Clipboard:** Ctrl+V pastes images, Ctrl+C copies the selected image as a PNG. The menu's
+  Paste reads the clipboard, which the browser may ask permission for.
+- **PDF export** downloads the file; "Export all sets…" downloads one PDF per set (the browser
+  may ask once to allow several downloads).
+- No always-on-top. The browser build runs on a single thread, so large PDFs and boards load more
+  slowly than on the desktop.
+
+### Running it locally
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk
+trunk serve                 # http://127.0.0.1:8080
+```
+
+### Publishing on GitHub Pages
+
+1. In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**.
+2. Push to `main` (or `master`). The workflow in `.github/workflows/pages.yml` builds the app with
+   Trunk and publishes it at `https://<user>.github.io/<repo>/`.
+
+### Setting up Google Drive saving
+
+Google Drive saving needs an OAuth client ID, which is free. The ID identifies the site to Google
+and is not a secret; no server or client secret is involved.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
+2. **APIs & Services → Library**: enable the **Google Drive API**.
+3. **Google Auth Platform** (the OAuth consent screen): give the app a name and support email and
+   choose the **External** audience. Under **Data access**, add the scope
+   `https://www.googleapis.com/auth/drive.file`. While the app is in *Testing*, only the Google
+   accounts listed as test users can sign in; `drive.file` is a non-sensitive scope, so you can
+   publish the app to *Production* without Google's sensitive-scope review.
+4. **Clients → Create client**, type **Web application**. Under **Authorized JavaScript origins**
+   add `https://<user>.github.io` (and `http://localhost:8080` / `http://127.0.0.1:8080` for
+   `trunk serve`). No redirect URIs are needed.
+5. Copy the client ID (`….apps.googleusercontent.com`) and give it to the site, either:
+   - as a repository variable named `GOOGLE_CLIENT_ID` (**Settings → Secrets and variables →
+     Actions → Variables**), which the workflow writes into `index.html`; or
+   - directly in `index.html`, in the `rifref-google-client-id` meta tag.
+
+   If neither is set, the app's Open and Save dialogs let you paste a client ID; it's then kept in
+   that browser only.
+
 ## Shortcuts
 
 Press **F1** in the app to see the same list.
@@ -86,6 +173,7 @@ Press **F1** in the app to see the same list.
 | Select | Click, Shift+click, or drag a box |
 | Scale | Drag a corner handle |
 | Rotate | Drag just outside a corner (Shift snaps to 15°) |
+| Rotate by 90° | R right, Shift+R left |
 | Paste / Copy / Cut | Ctrl+V / Ctrl+C / Ctrl+X |
 | Duplicate / Delete | Ctrl+D / Del |
 | Crop image | C, drag the handles; Enter applies, Esc cancels |
@@ -95,11 +183,17 @@ Press **F1** in the app to see the same list.
 | Flip | H horizontal, Shift+H vertical |
 | Reset transform | Ctrl+T |
 | Arrange | Ctrl+P |
+| Group / Ungroup | Ctrl+G / Ctrl+Shift+G |
+| Select / move a group | Click / drag its border |
+| Add to a group | Move, paste or draw inside its border |
+| Move an item within its group | Drag the item; the border grows to fit |
 | Bring to front / send to back | PgUp / PgDn |
 | Grid | G to show, N / Shift+N to change spacing, hold Shift while dragging to snap |
 | Undo / Redo | Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) |
 | New / Open / Save / Save as | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S |
 | Import images or PDF pages | Ctrl+I, or drag and drop |
+| Export regions as PDF | Ctrl+E, drag regions (Shift snaps); Enter saves, Esc leaves |
+| Edit export pages | Click to select, drag to move, drag edges/corners to resize, Alt+drag for a new page on top, arrows nudge, Del removes the selected (or last) page |
 | Always on top | Ctrl+Shift+T |
 | Toolbar | Tab |
 
@@ -110,9 +204,11 @@ A `.rifref` board is a JSON file with the following contents:
 - the background colour, grid settings and camera position;
 - every image, stored once as base64 in its original encoded format (crops don't re-encode it);
 - the items, which are images or strokes, each with its position, scale, rotation, flips, crop,
-  title and label colour;
+  title, label colour and group;
+- the groups, each with its border;
 - the links, which refer to items by their index and store each pin's position (in source pixels
-  for images, so crops don't move it).
+  for images, so crops don't move it);
+- the PDF export sets, each with its name, page regions and page options.
 
 Fields added in newer versions are optional, so older boards keep opening, including `.refb`
 files from before the rename.
@@ -122,11 +218,17 @@ files from before the rename.
 | File | Contents |
 | --- | --- |
 | `src/app.rs` | Application state, input, tools, drawing and UI |
-| `src/item.rs` | Board items, links and their geometry (hit testing, crop maths, link endpoints) |
+| `src/item.rs` | Board items, links, groups and their geometry (hit testing, crop maths, link endpoints) |
 | `src/smooth.rs` | Stroke smoothing (curve fitting) and the grid pen (45° snapping) |
 | `src/pdf.rs` | PDF rendering and the page-picker dialog |
+| `src/export.rs` | PDF export of board regions (a small vector PDF writer) |
 | `src/loader.rs` | Background decoding of images, clipboard data and boards |
 | `src/scene.rs` | The `.rifref` file format |
+| `src/task.rs` | Background work: threads on the desktop, cooperative tasks in the browser |
+| `src/app_web.rs` | Web build: Google Drive open/save, browser files, clipboard and downloads |
+| `src/web.rs` | Web build: bindings to the browser glue |
+| `web/bridge.js` | Browser glue: file picker, downloads, clipboard, Google sign-in and Drive API |
+| `index.html` | Web page for Trunk; holds the Google client ID |
 
 The images in the board screenshot are generated procedurally. The PDF in the import screenshot is
 the fig2dev manual.

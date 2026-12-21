@@ -1,9 +1,12 @@
 //! Scene file format (`.rifref`): a JSON document with images embedded as base64.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+
+use crate::export;
 
 pub const EXTENSION: &str = "rifref";
 /// Extensions also accepted when opening (boards saved before the rename).
@@ -26,6 +29,39 @@ pub struct SceneFile {
     pub items: Vec<SavedItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<SavedLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SavedGroup>,
+    /// Named sets of PDF export pages; absent in older boards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_sets: Vec<SavedExportSet>,
+    /// Index of the export set that was being edited.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub export_set: usize,
+}
+
+/// A named group of export pages (one page per region) with its own page options.
+#[derive(Serialize, Deserialize)]
+pub struct SavedExportSet {
+    pub name: String,
+    /// Regions on the board as [min_x, min_y, max_x, max_y], in page order.
+    #[serde(default)]
+    pub regions: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub options: export::Options,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// A border around the items whose `group` is its index.
+#[derive(Serialize, Deserialize)]
+pub struct SavedGroup {
+    /// The border as [min_x, min_y, max_x, max_y].
+    pub rect: [f32; 4],
+    /// Room kept between the items and the border, in board pixels.
+    #[serde(default)]
+    pub pad: f32,
 }
 
 /// A connection between `items[from]` and `items[to]`.
@@ -68,6 +104,9 @@ pub struct SavedItem {
     pub title_edge: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<[u8; 4]>,
+    /// Index into `groups`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
     pub kind: SavedKind,
 }
 
@@ -103,6 +142,9 @@ impl SceneFile {
             images: Vec::new(),
             items: Vec::new(),
             links: Vec::new(),
+            groups: Vec::new(),
+            export_sets: Vec::new(),
+            export_set: 0,
         }
     }
 
@@ -113,18 +155,69 @@ impl SceneFile {
     }
 }
 
+/// Where an open board lives, i.e. where Save writes it back to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Location {
+    /// A file on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+    /// A file in the user's Google Drive (web build).
+    #[cfg(target_arch = "wasm32")]
+    Drive { id: String, name: String },
+    /// A file opened from the user's computer in the browser; it can't be written back, so
+    /// saving asks where to save it.
+    #[cfg(target_arch = "wasm32")]
+    Upload { name: String },
+}
+
+impl Location {
+    /// The file name, e.g. `board.rifref`.
+    pub fn file_name(&self) -> String {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Location::File(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            #[cfg(target_arch = "wasm32")]
+            Location::Drive { name, .. } | Location::Upload { name } => name.clone(),
+        }
+    }
+
+    /// The file name without its extension.
+    pub fn stem(&self) -> String {
+        let name = self.file_name();
+        match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+            _ => name,
+        }
+    }
+}
+
+/// Whether a file name has one of the board extensions.
+pub fn is_scene_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| OPEN_EXTENSIONS.iter().any(|x| ext.eq_ignore_ascii_case(x)))
+}
+
+/// The board as the bytes of a `.rifref` file.
+pub fn to_bytes(scene: &SceneFile) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(scene).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write(path: &Path, scene: &SceneFile) -> Result<(), String> {
-    let json = serde_json::to_vec(scene).map_err(|e| e.to_string())?;
+    let json = to_bytes(scene)?;
     // Write to a temp file first so a crash never leaves a half-written scene.
     let tmp = path.with_extension(format!("{EXTENSION}.tmp"));
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Returns the scene plus the decoded (binary) image blobs, with `scene.images` emptied.
-pub fn read(path: &Path) -> Result<(SceneFile, Vec<Vec<u8>>), String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut scene: SceneFile = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+/// Parse the bytes of a `.rifref` file. Returns the scene plus the decoded (binary) image
+/// blobs, with `scene.images` emptied.
+pub fn from_bytes(data: &[u8]) -> Result<(SceneFile, Vec<Vec<u8>>), String> {
+    let mut scene: SceneFile = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     if scene.version > VERSION {
         return Err(format!("unsupported scene version {}", scene.version));
     }
@@ -156,6 +249,7 @@ mod tests {
                 title: title.into(),
                 title_edge: 0,
                 tag: (!title.is_empty()).then_some([200, 80, 80, 255]),
+                group: None,
                 kind: SavedKind::Unsupported,
             });
         }
@@ -181,5 +275,54 @@ mod tests {
             "items":[{"center":[0,0],"scale":1,"rotation":0,"kind":{"type":"note"}}]}"#;
         let old: SceneFile = serde_json::from_str(old).unwrap();
         assert!(old.links.is_empty() && old.items[0].title.is_empty());
+        assert!(old.export_sets.is_empty() && old.export_set == 0);
+        assert!(old.groups.is_empty() && old.items[0].group.is_none());
+    }
+
+    #[test]
+    fn scene_names_and_locations() {
+        assert!(is_scene_name("Case board.rifref"));
+        assert!(is_scene_name("old.REFB"));
+        assert!(!is_scene_name("photo.png"));
+        assert!(!is_scene_name("rifref"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let l = Location::File("/tmp/my.board.rifref".into());
+            assert_eq!(l.file_name(), "my.board.rifref");
+            assert_eq!(l.stem(), "my.board");
+        }
+    }
+
+    #[test]
+    fn export_sets_round_trip() {
+        let mut scene = SceneFile::new([0, 0, 0, 255], false, 32.0, ([0.0, 0.0], 1.0));
+        scene.export_sets.push(SavedExportSet {
+            name: "Handout".into(),
+            regions: vec![[0.0, 0.0, 100.0, 50.0], [10.0, 20.0, 30.0, 40.0]],
+            options: export::Options {
+                paper: export::Paper::A4,
+                margin_mm: 10.0,
+                max_dpi: None,
+                background: false,
+                links: false,
+                groups: true,
+            },
+        });
+        scene.export_set = 0;
+        let json = serde_json::to_string(&scene).unwrap();
+        let back: SceneFile = serde_json::from_str(&json).unwrap();
+        let set = &back.export_sets[0];
+        assert_eq!(set.name, "Handout");
+        assert_eq!(set.regions[1], [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(set.options.paper, export::Paper::A4);
+        assert_eq!(set.options.max_dpi, None);
+        assert!(!set.options.links);
+
+        // Missing options fall back to the defaults.
+        let partial = r#"{"name":"A","regions":[[0,0,1,1]],"options":{"paper":"letter"}}"#;
+        let set: SavedExportSet = serde_json::from_str(partial).unwrap();
+        assert_eq!(set.options.paper, export::Paper::Letter);
+        assert_eq!(set.options.max_dpi, export::Options::default().max_dpi);
+        assert!(set.options.links);
     }
 }

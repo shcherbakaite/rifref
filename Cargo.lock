@@ -3415,14 +3415,21 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 name = "rifref"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "arboard",
  "base64",
  "eframe",
  "hayro",
  "image",
+ "js-sys",
+ "log",
+ "miniz_oxide 0.8.9",
  "rfd",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
