@@ -152,7 +152,7 @@ and is not a secret; no server or client secret is involved.
   star), shown styled while you type. Text boxes fit their text, move, scale and rotate like
   any item, and print with real bold and italic in PDF exports.
 - **3D models (STL).** Drop or import `.stl` files (binary or ASCII) to show them on the board.
-  Alt+drag a model to turn it and Alt+scroll to zoom in; right-click → 3D view has standard views (front, top, isometric…), shaded, edges or wireframe display, lighting and colour, and Reset view.
+  Alt+drag a model to turn it and Alt+scroll to zoom in; the properties panel has standard views (front, top, isometric…), perspective or orthographic projection, shaded, edges or wireframe display, lighting and colour, and Reset view.
   A model is drawn as a picture that is only rendered again when its camera moves (a quick
   one while you turn it, a sharp one once you stop), so large boards stay fast. Each copy
   keeps its own view, the file is saved inside the board, and PDF exports and Ctrl+C get a

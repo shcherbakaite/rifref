@@ -86,6 +86,15 @@ pub enum Lighting {
     Flat,
 }
 
+/// How depth shows: things further away smaller, or every part at the same scale (as in a
+/// technical drawing, where parallel edges stay parallel).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Projection {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Material {
     #[default]
@@ -101,6 +110,7 @@ pub struct Look {
     pub display: Display,
     pub lighting: Lighting,
     pub material: Material,
+    pub projection: Projection,
 }
 
 impl Display {
@@ -117,6 +127,13 @@ impl Lighting {
         (Lighting::Headlight, "Headlight", "headlight"),
         (Lighting::Top, "From above", "top"),
         (Lighting::Flat, "Flat (no shading)", "flat"),
+    ];
+}
+
+impl Projection {
+    pub const ALL: [(Projection, &'static str, &'static str); 2] = [
+        (Projection::Perspective, "Perspective", "perspective"),
+        (Projection::Orthographic, "Orthographic", "orthographic"),
     ];
 }
 
@@ -176,7 +193,7 @@ impl View {
     /// Bit-exact identity, for knowing whether a picture shows this view.
     pub fn key(&self) -> [u32; 4] {
         let l = self.look;
-        let look = l.display as u32 | (l.lighting as u32) << 4 | (l.material as u32) << 8;
+        let look = l.display as u32 | (l.lighting as u32) << 4 | (l.material as u32) << 8 | (l.projection as u32) << 12;
         [self.yaw.to_bits(), self.pitch.to_bits(), self.zoom.to_bits(), look]
     }
 
@@ -423,10 +440,14 @@ fn rasterize(mesh: &Mesh, view: View, n: usize, line_px: f32) -> (Vec<[u8; 3]>, 
     };
     let look = view.look;
     let base = look.material.rgb();
+    // Orthographic: every point at the scale perspective gives the model's centre, so the
+    // model keeps its size when switching. Nothing is too near the camera then.
+    let ortho = look.projection == Projection::Orthographic;
     let project = |p: [f32; 3]| {
         let c = to_cam(p);
         let d = c[1] + dist;
-        (d >= near).then(|| [half + c[0] * f / d * half, half - c[2] * f / d * half, d])
+        let k = f / if ortho { dist } else { d } * half;
+        (ortho || d >= near).then(|| [half + c[0] * k, half - c[2] * k, d])
     };
     if look.display == Display::Wireframe {
         // Nearer lines brighter, so the front of the model reads.
@@ -442,14 +463,12 @@ fn rasterize(mesh: &Mesh, view: View, n: usize, line_px: f32) -> (Vec<[u8; 3]>, 
     for (t, normal) in mesh.normals.iter().enumerate() {
         let mut pts = [[0.0f32; 3]; 3];
         let mut clipped = false;
-        for k in 0..3 {
-            let c = to_cam(mesh.positions[t * 3 + k]);
-            let d = c[1] + dist;
-            if d < near {
+        for (k, pt) in pts.iter_mut().enumerate() {
+            let Some(p) = project(mesh.positions[t * 3 + k]) else {
                 clipped = true;
                 break;
-            }
-            pts[k] = [half + c[0] * f / d * half, half - c[2] * f / d * half, d];
+            };
+            *pt = p;
         }
         if clipped {
             continue;
@@ -655,6 +674,41 @@ mod tests {
             v.look.lighting = l;
             assert!(covered(&render(&mesh, v, 48, 1)) > 0);
         }
+    }
+
+    #[test]
+    fn orthographic_keeps_far_and_near_ends_the_same_size() {
+        // A long bar seen end-on at an angle: in perspective its near end looks bigger.
+        let tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a, b, c];
+        let mut positions = Vec::new();
+        for y in [-1.0f32, 1.0] {
+            // A small square at each end of the bar (two triangles).
+            let (a, b, c, d) = ([-0.1, y, -0.1], [0.1, y, -0.1], [0.1, y, 0.1], [-0.1, y, 0.1]);
+            positions.extend(tri(a, b, c));
+            positions.extend(tri(a, c, d));
+        }
+        let mut stl = String::from("solid bar\n");
+        for t in positions.chunks(3) {
+            stl += "facet normal 0 0 0\nouter loop\n";
+            for p in t {
+                stl += &format!("vertex {} {} {}\n", p[0], p[1], p[2]);
+            }
+            stl += "endloop\nendfacet\n";
+        }
+        stl += "endsolid bar\n";
+        let mesh = parse_stl(stl.as_bytes()).unwrap();
+        let mut v = View::default();
+        v.set_standard(0.0, 0.0); // looking along +Y: the ends straight behind each other
+        v.look.lighting = Lighting::Flat;
+        let width = |img: &image::RgbaImage| img.enumerate_pixels().filter(|p| p.2[3] > 0).map(|p| p.0).max().unwrap()
+            - img.enumerate_pixels().filter(|p| p.2[3] > 0).map(|p| p.0).min().unwrap();
+        let persp = render(&mesh, v, 200, 1);
+        v.look.projection = Projection::Orthographic;
+        let ortho = render(&mesh, v, 200, 1);
+        // Perspective shows the near square (much) bigger than the far one would be;
+        // orthographic shows both the same, between the two.
+        assert!(width(&persp) > width(&ortho) + 5, "{} vs {}", width(&persp), width(&ortho));
+        assert_ne!(v.key(), { let mut p = v; p.look.projection = Projection::Perspective; p.key() });
     }
 
     #[test]

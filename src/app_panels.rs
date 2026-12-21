@@ -427,6 +427,21 @@ impl App {
                 self.reset_model_views();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            for (p, label, _) in model::Projection::ALL {
+                if ui
+                    .selectable_label(cur.look.projection == p, label)
+                    .on_hover_text(if p == model::Projection::Orthographic {
+                        "No perspective: parallel edges stay parallel, as in a drawing"
+                    } else {
+                        "Further away looks smaller, as a camera sees it"
+                    })
+                    .clicked()
+                {
+                    self.change_model_views(|v| v.look.projection = p);
+                }
+            }
+        });
         ui.weak("Alt+drag turns it, Alt+scroll zooms.");
         ui.label(egui::RichText::new("Display").small().weak());
         ui.horizontal_wrapped(|ui| {

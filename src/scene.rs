@@ -587,4 +587,6 @@ pub struct SavedLook {
     pub lighting: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub material: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub projection: String,
 }

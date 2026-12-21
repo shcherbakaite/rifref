@@ -1375,6 +1375,12 @@ impl App {
             }
         }
         ui.separator();
+        for (p, label, _) in model::Projection::ALL {
+            if ui.radio(cur.look.projection == p, label).clicked() {
+                self.change_model_views(|v| v.look.projection = p);
+            }
+        }
+        ui.separator();
         ui.label(egui::RichText::new("Display").small().weak());
         for (d, label, _) in model::Display::ALL {
             if ui.radio(cur.look.display == d, label).clicked() {
@@ -1575,6 +1581,7 @@ impl App {
                             display: model::look_name(&model::Display::ALL, l.display).into(),
                             lighting: model::look_name(&model::Lighting::ALL, l.lighting).into(),
                             material: model::look_name(&model::Material::ALL, l.material).into(),
+                            projection: model::look_name(&model::Projection::ALL, l.projection).into(),
                         }
                     }),
                 },
@@ -1745,6 +1752,7 @@ impl App {
                                     display: model::look_from(&model::Display::ALL, &l.display),
                                     lighting: model::look_from(&model::Lighting::ALL, &l.lighting),
                                     material: model::look_from(&model::Material::ALL, &l.material),
+                                    projection: model::look_from(&model::Projection::ALL, &l.projection),
                                 };
                             }
                             (
@@ -6907,6 +6915,7 @@ mod tests {
                 display: model::Display::Wireframe,
                 lighting: model::Lighting::Headlight,
                 material: model::Material::Clay,
+                projection: model::Projection::Orthographic,
             }
         });
         app.deselect_all();
