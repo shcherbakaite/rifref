@@ -1,2 +1,3 @@
 /target
 *.rifref.tmp
+/dist

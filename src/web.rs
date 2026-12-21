@@ -38,6 +38,30 @@ extern "C" {
     fn js_drive_save(id: Option<String>, name: &str, data: &[u8]) -> Promise;
     #[wasm_bindgen(js_namespace = ["rifref", "drive"], js_name = signOut)]
     fn js_drive_sign_out();
+
+    #[wasm_bindgen(js_namespace = rifref, js_name = decodeImage)]
+    fn js_decode_image(data: &[u8], max_side: u32) -> Promise;
+    #[wasm_bindgen(js_namespace = rifref, js_name = linkedBoard)]
+    fn js_linked_board() -> String;
+    #[wasm_bindgen(js_namespace = rifref, js_name = setLinkedBoard)]
+    fn js_set_linked_board(id: &str);
+
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = isAvailable)]
+    fn js_server_available() -> bool;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = list)]
+    fn js_server_list() -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = load)]
+    fn js_server_load(id: &str) -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = rev)]
+    fn js_server_rev(id: &str) -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = missing)]
+    fn js_server_missing(keys_json: &str) -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = putAsset)]
+    fn js_server_put_asset(key: &str, data: &[u8]) -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = getAssets)]
+    fn js_server_get_assets(keys: Array) -> Promise;
+    #[wasm_bindgen(js_namespace = ["rifref", "server"], js_name = save)]
+    fn js_server_save(id: Option<String>, name: &str, data: &[u8], rev: Option<f64>) -> Promise;
 }
 
 /// A file the user picked, dropped or pasted.
@@ -187,4 +211,159 @@ pub async fn drive_save(
     let saved: Saved =
         serde_json::from_str(&v.as_string().unwrap_or_default()).map_err(|e| e.to_string())?;
     Ok((saved.id, saved.name))
+}
+
+// ------------------------------------------------------------- the hosting server
+
+/// Why a save to the server failed.
+pub enum ServerSaveError {
+    /// Someone else saved the board since it was loaded (or last saved) here.
+    Conflict,
+    /// The server runs a newer version of the app: this page must be reloaded to save.
+    Outdated,
+    Other(String),
+}
+
+#[derive(Deserialize)]
+struct ServerSaved {
+    id: String,
+    name: String,
+    rev: u64,
+}
+
+/// Whether the page is served by rifref-server, which can store boards.
+pub fn server_available() -> bool {
+    js_server_available()
+}
+
+/// The boards stored on the server, newest first (same shape as Drive's list).
+pub async fn server_list() -> Result<Vec<DriveFile>, String> {
+    let v = await_promise(js_server_list()).await?;
+    serde_json::from_str(&v.as_string().unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+/// A board's bytes, its revision and its name.
+pub async fn server_load(id: &str) -> Result<(Vec<u8>, u64, String), String> {
+    let v = await_promise(js_server_load(id)).await?;
+    let data = Reflect::get(&v, &"data".into())
+        .ok()
+        .and_then(|d| d.dyn_into::<Uint8Array>().ok())
+        .ok_or_else(|| "unexpected reply from the server".to_string())?;
+    let rev = Reflect::get(&v, &"rev".into()).ok().and_then(|r| r.as_f64()).unwrap_or(0.0);
+    let name = Reflect::get(&v, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
+    Ok((data.to_vec(), rev as u64, name))
+}
+
+#[derive(Deserialize)]
+struct RevReply {
+    rev: u64,
+    #[serde(default)]
+    viewers: usize,
+}
+
+/// The board's current revision on the server, and how many others have it open.
+pub async fn server_rev(id: &str) -> Result<(u64, usize), String> {
+    let v = await_promise(js_server_rev(id)).await?;
+    let r: RevReply = serde_json::from_str(&v.as_string().unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok((r.rev, r.viewers))
+}
+
+/// The server board named in the page address (`#board=<id>`), if any.
+pub fn linked_board() -> Option<String> {
+    Some(js_linked_board()).filter(|s| !s.is_empty())
+}
+
+/// Put the open server board in the page address (empty clears it), so it can be shared.
+pub fn set_linked_board(id: &str) {
+    js_set_linked_board(id);
+}
+
+/// Create (`id` = None) or overwrite a board. With `rev`, the save is refused if the board
+/// changed on the server since that revision. Returns its id, name and new revision.
+pub async fn server_save(
+    id: Option<String>,
+    name: &str,
+    data: &[u8],
+    rev: Option<u64>,
+) -> Result<(String, String, u64), ServerSaveError> {
+    let v = JsFuture::from(js_server_save(id, name, data, rev.map(|r| r as f64)))
+        .await
+        .map_err(|e| match error_text(e) {
+            m if m == "conflict" => ServerSaveError::Conflict,
+            m if m == "outdated" => ServerSaveError::Outdated,
+            m => ServerSaveError::Other(m),
+        })?;
+    let saved: ServerSaved = serde_json::from_str(&v.as_string().unwrap_or_default())
+        .map_err(|e| ServerSaveError::Other(e.to_string()))?;
+    Ok((saved.id, saved.name, saved.rev))
+}
+
+/// Upload the pictures and files a board refers to that the server doesn't have yet.
+/// Returns how many bytes were sent.
+pub async fn server_upload_assets(assets: &[(String, std::sync::Arc<Vec<u8>>)]) -> Result<usize, String> {
+    if assets.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<&str> = assets.iter().map(|(k, _)| k.as_str()).collect();
+    let json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
+    let v = await_promise(js_server_missing(&json)).await?;
+    let missing: std::collections::HashSet<String> =
+        serde_json::from_str(&v.as_string().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let mut sent = 0;
+    for (key, bytes) in assets.iter().filter(|(k, _)| missing.contains(k)) {
+        await_promise(js_server_put_asset(key, bytes)).await?;
+        sent += bytes.len();
+    }
+    Ok(sent)
+}
+
+/// The bytes the server stores under each of `keys`.
+pub async fn server_get_assets(keys: Vec<String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    if keys.is_empty() {
+        return Ok(Default::default());
+    }
+    let arr = Array::new();
+    for k in &keys {
+        arr.push(&JsValue::from_str(k));
+    }
+    let v = await_promise(js_server_get_assets(arr)).await?;
+    let list = v.dyn_into::<Array>().map_err(|_| "unexpected reply from the server".to_string())?;
+    let mut out = std::collections::HashMap::new();
+    for (k, d) in keys.into_iter().zip(list.iter()) {
+        let d = d.dyn_into::<Uint8Array>().map_err(|_| "unexpected reply from the server".to_string())?;
+        out.insert(k, d.to_vec());
+    }
+    Ok(out)
+}
+
+/// A picture decoded by the browser: RGBA pixels (scaled to fit), and its full size.
+pub struct BrowserImage {
+    pub width: usize,
+    pub height: usize,
+    pub orig_width: usize,
+    pub orig_height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Decode an encoded picture with the browser (`createImageBitmap`), scaled to fit in
+/// `max_side`, honouring its EXIF orientation. Fails for formats the browser doesn't read.
+pub async fn decode_image(data: &[u8], max_side: usize) -> Result<BrowserImage, String> {
+    let v = await_promise(js_decode_image(data, max_side as u32)).await?;
+    let num = |k: &str| Reflect::get(&v, &k.into()).ok().and_then(|x| x.as_f64()).unwrap_or(0.0) as usize;
+    let rgba = Reflect::get(&v, &"rgba".into())
+        .ok()
+        .and_then(|d| d.dyn_into::<Uint8Array>().ok())
+        .ok_or_else(|| "unexpected reply from the decoder".to_string())?
+        .to_vec();
+    let img = BrowserImage {
+        width: num("width"),
+        height: num("height"),
+        orig_width: num("origWidth"),
+        orig_height: num("origHeight"),
+        rgba,
+    };
+    if img.width == 0 || img.height == 0 || img.rgba.len() != img.width * img.height * 4 {
+        return Err("the browser could not decode this picture".into());
+    }
+    Ok(img)
 }

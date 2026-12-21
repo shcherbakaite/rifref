@@ -4,7 +4,113 @@ A reference board in the spirit of [PureRef](https://www.pureref.com/), written 
 [egui](https://github.com/emilk/egui). Drop images and PDF pages onto an infinite canvas, arrange
 them, sketch over them, and connect them with titled cards and links like an investigation board.
 
+It runs in the browser first: host it with the small server in `server/` and a team shares its
+boards, with everyone's changes merged live. The same code also builds as a desktop app.
+
 ![A RifRef board with titled, colour-labelled cards, pinned links between spots on them, pen annotations and a grid-snapped sketch](docs/screenshots/board.png)
+
+## In the browser
+
+RifRef is drawn with egui's WebGL backend. Where a board can live depends on how the page is
+hosted:
+
+- **Shared boards on your own server** (`server/rifref_server.py`, below): the page opens on a
+  list of the team's boards. A shared board saves itself a moment after each change, and
+  changes other people make show up within a few seconds, merged into yours (see
+  [Editing together](#editing-together)). The address bar shows `#board=<id>`, so a board's
+  link can be sent to someone.
+- **Google Drive**, on any host (including free GitHub Pages): each person's own boards.
+- **Files**: download a `.rifref` file, which the desktop app opens too (and the other way round).
+
+How the browser build differs from the desktop app:
+
+- **Open / Save** (Ctrl+O / Ctrl+S) offer the server's shared boards (when there is a server),
+  Google Drive or a file on your computer. Boards saved
+  to Drive go into a "RifRef" folder. RifRef only asks for access to the files it creates itself
+  (the `drive.file` scope), so a board that got into Drive some other way (say, synced from the
+  desktop) is opened with "Open a file from this computer" instead.
+- After a reload, the last Drive board is offered on the empty board. Leaving the page with
+  unsaved changes asks first.
+- **New board** is in the right-click menu (File → New): browsers keep Ctrl+N for themselves.
+- **Clipboard:** Ctrl+V pastes images, Ctrl+C copies the selected image as a PNG. The menu's
+  Paste reads the clipboard, which the browser may ask permission for.
+- **Attachments** can't be opened by a web page, so opening one downloads it instead.
+- **PDF export** downloads the file; "Export all sets…" downloads one PDF per set (the browser
+  may ask once to allow several downloads).
+- No always-on-top. The browser build runs on a single thread, so large PDFs and boards load more
+  slowly than on the desktop.
+
+### Running it locally
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk
+trunk serve                 # http://127.0.0.1:8080
+```
+
+### Editing together
+
+Several people can have a shared board open at once. The status line shows
+`live · saved · 2 others here`.
+
+- Each item, link and group has a stable id (saved in the board), so the app can tell what
+  each person changed. When someone else's version arrives, it is merged with the last version
+  you both had: changes to different items all survive, and so do changes to *different
+  parts* of the same item (one person moves a card while another retitles it or edits its
+  text). When two people change the same part, the later save wins.
+- Something deleted on one side and changed on the other is kept, so nobody's work vanishes.
+- Their changes wait while you're dragging or typing, and arrive when you let go.
+- Undo only takes back your own changes: your undo history is updated with theirs too.
+- Pan and zoom are your own.
+
+On the server, each picture, attachment and 3D model is stored once and the board refers to it, so
+a save sends only the board itself plus anything newly added. A board opens with grey placeholders
+where its pictures go; they fill in shortly after, nearest the middle of the view first, decoded by the
+browser in the background. PDF export, "Download file" and Google Drive wait until all pictures are in.
+
+### Hosting it with shared boards on your own server
+
+`server/rifref_server.py` (Python 3.8+, standard library only) serves `dist/` and stores the
+shared boards. Saves carry the revision they were based on, and the server refuses a stale one
+(HTTP 409), so the app merges and tries again instead of overwriting.
+
+```sh
+trunk build --release
+RIFREF_BIND=127.0.0.1:8081 RIFREF_DATA=/var/lib/rifref/boards python3 server/rifref_server.py
+```
+
+Each board is a `<id>.rifref` file plus a `<id>.json` with its name and revision; the version
+before the last save is kept as `<id>.rifref.prev`. `deploy.sh` installs it as a systemd
+service behind Caddy (HTTPS).
+
+### Publishing on GitHub Pages
+
+1. In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**.
+2. Push to `main` (or `master`). The workflow in `.github/workflows/pages.yml` builds the app with
+   Trunk and publishes it at `https://<user>.github.io/<repo>/`.
+
+### Setting up Google Drive saving
+
+Google Drive saving needs an OAuth client ID, which is free. The ID identifies the site to Google
+and is not a secret; no server or client secret is involved.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
+2. **APIs & Services → Library**: enable the **Google Drive API**.
+3. **Google Auth Platform** (the OAuth consent screen): give the app a name and support email and
+   choose the **External** audience. Under **Data access**, add the scope
+   `https://www.googleapis.com/auth/drive.file`. While the app is in *Testing*, only the Google
+   accounts listed as test users can sign in; `drive.file` is a non-sensitive scope, so you can
+   publish the app to *Production* without Google's sensitive-scope review.
+4. **Clients → Create client**, type **Web application**. Under **Authorized JavaScript origins**
+   add `https://<user>.github.io` (and `http://localhost:8080` / `http://127.0.0.1:8080` for
+   `trunk serve`). No redirect URIs are needed.
+5. Copy the client ID (`….apps.googleusercontent.com`) and give it to the site, either:
+   - as a repository variable named `GOOGLE_CLIENT_ID` (**Settings → Secrets and variables →
+     Actions → Variables**), which the workflow writes into `index.html`; or
+   - directly in `index.html`, in the `rifref-google-client-id` meta tag.
+
+   If neither is set, the app's Open and Save dialogs let you paste a client ID; it's then kept in
+   that browser only.
 
 ## Features
 
@@ -37,6 +143,32 @@ them, sketch over them, and connect them with titled cards and links like an inv
     sparse mouse sampling. Smoothing strength is adjustable.
   - Stroke width is in board pixels, so strokes stay in proportion to the images at any zoom.
   - The eraser splits strokes where it passes.
+- **Free text.** Press Shift+T (or pick the Text tool), click anywhere and type. Select
+  words and press Ctrl+B for bold or Ctrl+I for italic (or use the B and I buttons); A− / A+
+  change the size and the colour chips the colour. Ctrl+K (or the Link button) makes the
+  selection a link, written `[text](https://address)`; Ctrl+click a link to open it (only web
+  and mail links open). Lines starting with `#`, `##` or `###` are
+  bigger headings. Formatting is kept as light markup (`**bold**`, `*italic*`, `\*` for a
+  star), shown styled while you type. Text boxes fit their text, move, scale and rotate like
+  any item, and print with real bold and italic in PDF exports.
+- **3D models (STL).** Drop or import `.stl` files (binary or ASCII) to show them on the board.
+  Alt+drag a model to turn it and Alt+scroll to zoom in; right-click → 3D view has standard views (front, top, isometric…), shaded, edges or wireframe display, lighting and colour, and Reset view.
+  A model is drawn as a picture that is only rendered again when its camera moves (a quick
+  one while you turn it, a sharp one once you stop), so large boards stay fast. Each copy
+  keeps its own view, the file is saved inside the board, and PDF exports and Ctrl+C get a
+  sharp picture.
+- **Text on a background.** Any text can have a coloured background (right-click →
+  Background), which turns it into a sticky note; None takes it away again. M (or right-click →
+  Add text with background) starts one under the cursor that wraps at a fixed width, and its
+  height follows the text. While editing, drag the right edge to change where it wraps (the
+  text size stays); outside editing the corners scale it as before. Pasting plain text makes a wrapped text box, and Ctrl+C copies the
+  selected text. Notes from older boards open as text on their paper colour.
+- **File attachments.** Attach any file to the board with U (or right-click → Attach files…).
+  Files that aren't pictures, PDFs or boards are attached when dropped or pasted as well. Each
+  one shows as a card with its type, name and size, and can be titled, labelled, grouped and
+  linked. Double-click a card (or press Enter) to open the file with its usual program, or use
+  right-click → Save attachment as…. Attachments are stored inside the board file byte for byte,
+  so large files make large boards.
 - **Titles and labels.** Give an image a caption bar (T, F2, or double-click the bar) and a label
   colour to group related cards; the colour square on the bar opens the palette. The bar goes on whichever edge is on top when you first add the
   title, then stays on that edge through rotation and flips, with the text never mirrored.
@@ -71,7 +203,8 @@ them, sketch over them, and connect them with titled cards and links like an inv
   - The background colour can be left out for printing, and links (with their pins) can be
     left out too, and so can group borders.
 - **Boards.**
-  - Everything is saved in a single `.rifref` file, a JSON document with the images embedded.
+  - Everything is saved in a single `.rifref` file, a JSON document with the images and
+    attached files embedded.
   - The last board reopens on start, and unsaved changes are guarded.
   - Undo and redo cover every edit.
 - Always-on-top mode, a hideable toolbar, and four background colours.
@@ -97,65 +230,6 @@ Running the tests:
 ```sh
 cargo test
 ```
-
-## Web version
-
-The same app also runs in the browser, drawn with egui's WebGL backend, and can be hosted for
-free on GitHub Pages. Boards are saved to your Google Drive, or downloaded as `.rifref` files
-that the desktop app opens too (and the other way round).
-
-How it differs from the desktop app:
-
-- **Open / Save** (Ctrl+O / Ctrl+S) offer Google Drive or a file on your computer. Boards saved
-  to Drive go into a "RifRef" folder. RifRef only asks for access to the files it creates itself
-  (the `drive.file` scope), so a board that got into Drive some other way (say, synced from the
-  desktop) is opened with "Open a file from this computer" instead.
-- After a reload, the last Drive board is offered on the empty board. Leaving the page with
-  unsaved changes asks first.
-- **New board** is in the right-click menu (File → New): browsers keep Ctrl+N for themselves.
-- **Clipboard:** Ctrl+V pastes images, Ctrl+C copies the selected image as a PNG. The menu's
-  Paste reads the clipboard, which the browser may ask permission for.
-- **PDF export** downloads the file; "Export all sets…" downloads one PDF per set (the browser
-  may ask once to allow several downloads).
-- No always-on-top. The browser build runs on a single thread, so large PDFs and boards load more
-  slowly than on the desktop.
-
-### Running it locally
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install --locked trunk
-trunk serve                 # http://127.0.0.1:8080
-```
-
-### Publishing on GitHub Pages
-
-1. In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**.
-2. Push to `main` (or `master`). The workflow in `.github/workflows/pages.yml` builds the app with
-   Trunk and publishes it at `https://<user>.github.io/<repo>/`.
-
-### Setting up Google Drive saving
-
-Google Drive saving needs an OAuth client ID, which is free. The ID identifies the site to Google
-and is not a secret; no server or client secret is involved.
-
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
-2. **APIs & Services → Library**: enable the **Google Drive API**.
-3. **Google Auth Platform** (the OAuth consent screen): give the app a name and support email and
-   choose the **External** audience. Under **Data access**, add the scope
-   `https://www.googleapis.com/auth/drive.file`. While the app is in *Testing*, only the Google
-   accounts listed as test users can sign in; `drive.file` is a non-sensitive scope, so you can
-   publish the app to *Production* without Google's sensitive-scope review.
-4. **Clients → Create client**, type **Web application**. Under **Authorized JavaScript origins**
-   add `https://<user>.github.io` (and `http://localhost:8080` / `http://127.0.0.1:8080` for
-   `trunk serve`). No redirect URIs are needed.
-5. Copy the client ID (`….apps.googleusercontent.com`) and give it to the site, either:
-   - as a repository variable named `GOOGLE_CLIENT_ID` (**Settings → Secrets and variables →
-     Actions → Variables**), which the workflow writes into `index.html`; or
-   - directly in `index.html`, in the `rifref-google-client-id` meta tag.
-
-   If neither is set, the app's Open and Save dialogs let you paste a client ID; it's then kept in
-   that browser only.
 
 ## Shortcuts
 
@@ -208,7 +282,9 @@ A `.rifref` board is a JSON file with the following contents:
 - the groups, each with its border;
 - the links, which refer to items by their index and store each pin's position (in source pixels
   for images, so crops don't move it);
-- the PDF export sets, each with its name, page regions and page options.
+- the PDF export sets, each with its name, page regions and page options;
+- a stable `id` on every item, group and link, so copies of a board edited by different people
+  can be merged (boards from before ids get them from their position).
 
 Fields added in newer versions are optional, so older boards keep opening, including `.refb`
 files from before the rename.
@@ -225,9 +301,12 @@ files from before the rename.
 | `src/loader.rs` | Background decoding of images, clipboard data and boards |
 | `src/scene.rs` | The `.rifref` file format |
 | `src/task.rs` | Background work: threads on the desktop, cooperative tasks in the browser |
-| `src/app_web.rs` | Web build: Google Drive open/save, browser files, clipboard and downloads |
+| `src/merge.rs` | Three-way merge of a board's items, links and groups (shared boards) |
+| `src/app_web.rs` | Web build: shared boards (live sync), Google Drive, browser files, clipboard and downloads |
 | `src/web.rs` | Web build: bindings to the browser glue |
-| `web/bridge.js` | Browser glue: file picker, downloads, clipboard, Google sign-in and Drive API |
+| `web/bridge.js` | Browser glue: file picker, downloads, clipboard, board links, server and Drive APIs |
+| `server/rifref_server.py` | Serves the web build and stores shared boards (revisions, who's here) |
+| `deploy.sh` | Builds and installs the web build and server on a Linux host behind Caddy |
 | `index.html` | Web page for Trunk; holds the Google client ID |
 
 The images in the board screenshot are generated procedurally. The PDF in the import screenshot is

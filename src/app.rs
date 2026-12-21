@@ -14,11 +14,15 @@ use eframe::egui::{
 };
 
 use crate::item::{
-    polyline_distance, rotate, segment_distance, stroke_geometry, Content,
-    Frame as SelFrame, Group, ImageAsset, Item, Link, StrokeData, TitleBar, FULL_CROP,
+    format_bytes, ink_on, polyline_distance, rotate, segment_distance, stroke_geometry, Content,
+    FileAsset, Frame as SelFrame, Group, ImageAsset, Item, Link, ModelData, StrokeData,
+    TextData, TitleBar, FILE_CARD_SIZE, FULL_CROP, MODEL_SIZE, NOTE_FONT, NOTE_SIZE,
+    TEXT_BG_PAD,
 };
+use crate::rich;
+use crate::model;
 use crate::export;
-use crate::loader::{self, Decoded, Layout, LoadMsg};
+use crate::loader::{self, Decoded, Layout, LoadMsg, ModelKey, NamedFile};
 use crate::pdf;
 use crate::scene::{self, Location, SavedGroup, SavedItem, SavedKind, SavedLink, SceneFile};
 use crate::smooth;
@@ -26,6 +30,7 @@ use crate::smooth;
 #[cfg(target_arch = "wasm32")]
 #[path = "app_web.rs"]
 mod web_ui;
+
 
 /// A board to open: a file on the desktop, a file or Google Drive board on the web.
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,6 +80,56 @@ pub(crate) const TAG_COLORS: [Color32; 8] = [
     Color32::from_rgb(64, 110, 200),
     Color32::from_rgb(120, 86, 196),
 ];
+/// Note paper colours; the first is the default for new notes.
+pub(crate) const NOTE_COLORS: [Color32; 7] = [
+    Color32::from_rgb(250, 228, 130),
+    Color32::from_rgb(250, 190, 200),
+    Color32::from_rgb(170, 215, 250),
+    Color32::from_rgb(180, 230, 170),
+    Color32::from_rgb(245, 245, 240),
+    Color32::from_rgb(210, 190, 245),
+    Color32::from_rgb(52, 52, 58),
+];
+/// Background of file cards.
+pub(crate) const FILE_CARD_COLOR: Color32 = Color32::from_rgb(46, 48, 54);
+/// Shortest a note gets when it is fitted to its text, in local board pixels.
+/// Line height of note text, relative to the font size.
+pub(crate) const NOTE_LINE: f32 = 1.25;
+
+/// Side of the picture of a model shown while its camera is moving, and of the sharp one
+/// rendered (in the background) once it stops, in pixels.
+const MODEL_LIVE_PX: u32 = 320;
+const MODEL_STILL_PX: u32 = 768;
+
+/// Font sizes offered for free text (board pixels), and the size of new text.
+const TEXT_SIZES: [f32; 15] = [
+    10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 40.0, 48.0, 64.0, 80.0, 96.0, 128.0, 160.0, 200.0,
+];
+const DEFAULT_TEXT_SIZE: f32 = 24.0;
+/// Text on a background (M) starts smaller and wraps, like a sticky note.
+const DEFAULT_NOTE_TEXT_SIZE: f32 = NOTE_FONT;
+const NOTE_WRAP: f32 = NOTE_SIZE.x - TEXT_BG_PAD * 2.0;
+/// A press and release on a pin closer than this (screen pixels) is a click: follow the link.
+const PIN_CLICK_PX: f32 = 4.0;
+/// How long the view takes to glide to the other end of a link.
+const FLIGHT_SECS: f64 = 0.45;
+
+#[derive(Clone, Copy)]
+struct Flight {
+    /// (pan, zoom) at the start and the end.
+    from: (Vec2, f32),
+    to: (Vec2, f32),
+    /// Set on the first frame of the flight.
+    start: Option<f64>,
+}
+
+/// Pasted text wraps at this width.
+pub(crate) const PASTE_WRAP: f32 = 480.0;
+/// How far the second pass of bold text is offset, relative to the font size.
+pub(crate) const BOLD_OFFSET: f32 = 0.055;
+/// Colour of link text.
+pub(crate) const LINK_COLOR: Color32 = Color32::from_rgb(90, 160, 255);
+
 /// Link line width and arrowhead length, in screen pixels.
 pub(crate) const LINK_PX: f32 = 2.0;
 pub(crate) const ARROW_PX: f32 = 11.0;
@@ -99,6 +154,7 @@ enum Tool {
     Pen,
     Eraser,
     Link,
+    Text,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +228,11 @@ enum Drag {
     Erase {
         changed: bool,
     },
+    /// Turning the camera of model item `id` (Alt+drag); `last` is the pointer (screen).
+    Orbit {
+        id: u64,
+        last: Pos2,
+    },
     /// Dragging a new link out of item `from`, pinned at `from_at` (content coordinates);
     /// `at` is the pointer (world).
     Link {
@@ -179,11 +240,13 @@ enum Drag {
         from_at: Pos2,
         at: Pos2,
     },
-    /// Moving one pin of link `link` (its `to` end if `to_end`); `at` is the pointer (world).
+    /// Moving one pin of link `link` (its `to` end if `to_end`); `at` is the pointer (world),
+    /// `start` where it was pressed. Let go where it was pressed, it follows the link instead.
     Pin {
         link: usize,
         to_end: bool,
         at: Pos2,
+        start: Pos2,
     },
     /// Dragging out a PDF export region (world).
     Region {
@@ -226,11 +289,58 @@ impl ExportSet {
 const REGION_EDGE_PX: f32 = 6.0;
 
 /// Undo state: everything the user edits on the board.
+#[derive(Clone)]
 struct Snapshot {
     items: Vec<Item>,
     links: Vec<Link>,
     groups: Vec<Group>,
     export_sets: Vec<ExportSet>,
+}
+
+/// A board's contents made from a saved scene (see `App::build_from_scene`).
+struct Built {
+    snap: Snapshot,
+    export_set: usize,
+    background: Color32,
+    grid: bool,
+    grid_size: f32,
+    view: Option<([f32; 2], f32)>,
+    /// Pictures or files that couldn't be loaded, and items of unknown kinds.
+    missing: usize,
+    skipped: usize,
+}
+
+/// Ids for boards saved before ids were: from the position, so every copy agrees. Ids made
+/// while editing start above these (see `session_id_base`).
+const LEGACY_ITEM_IDS: u64 = 1;
+const LEGACY_GROUP_IDS: u64 = 1 << 18;
+const LEGACY_LINK_IDS: u64 = 2 << 18;
+
+/// Add an attached file's bytes to a scene being saved, or (with `refs`) a reference to them.
+fn add_file(scene: &mut SceneFile, refs: Option<&mut Vec<(String, Arc<Vec<u8>>)>>, bytes: &Arc<Vec<u8>>) -> usize {
+    match refs {
+        Some(r) => {
+            let key = scene::asset_key(crate::item::bytes_hash(bytes), bytes.len());
+            r.push((key.clone(), bytes.clone()));
+            scene.add_file_ref(&key)
+        }
+        None => scene.add_file(bytes),
+    }
+}
+
+/// Where this session's ids start: a random multiple of 2^20, so items made by different
+/// people at the same time don't collide. Stays below 2^53, which JSON readers keep exact.
+fn session_id_base() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    let r = (js_sys::Math::random() * 4_294_967_295.0) as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let r = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish() & 0xffff_ffff
+    };
+    (r.max(1)) << 20
 }
 
 /// The label colour palette opened from a title bar's colour square.
@@ -249,6 +359,32 @@ struct TitleEdit {
     focus: bool,
 }
 
+/// A note's text being typed in the editor.
+/// Free text being typed in the editor.
+struct TextBoxEdit {
+    id: u64,
+    text: String,
+    size: f32,
+    color: Color32,
+    /// Focus the text field on the next frame (just opened, or a button was clicked).
+    focus: bool,
+    /// The text box was just made for this edit: an empty result removes it again.
+    fresh: bool,
+    /// Wrap width (local board pixels), changed by dragging the editor's side handle.
+    wrap: Option<f32>,
+}
+
+/// The picture shown for a model item.
+struct ModelRender {
+    /// What `texture` shows.
+    key: ModelKey,
+    texture: egui::TextureHandle,
+    /// Rendered at full quality (not the quick picture shown while orbiting).
+    sharp: bool,
+    /// A sharp picture being rendered in the background, for this key.
+    pending: Option<ModelKey>,
+}
+
 enum Pending {
     Close,
     New,
@@ -262,6 +398,8 @@ pub struct App {
     next_id: u64,
 
     pan: Vec2,
+    /// The view gliding to somewhere else (following a link).
+    flight: Option<Flight>,
     zoom: f32,
     view_init: bool,
     canvas_rect: Rect,
@@ -275,6 +413,9 @@ pub struct App {
     /// Where the board is saved (None for a new board).
     location: Option<Location>,
     dirty: bool,
+    /// Counts edits, so the web build can save a shared board once editing pauses.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    edits: u64,
     pending: Option<Pending>,
     allow_close: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -300,6 +441,9 @@ pub struct App {
 
     cropping: Option<CropState>,
     title_edit: Option<TitleEdit>,
+    textbox_edit: Option<TextBoxEdit>,
+    /// Pictures of the model items, by item id.
+    model_renders: HashMap<u64, ModelRender>,
     tag_picker: Option<TagPicker>,
     /// Item under the pointer this frame (shows its title bar's colour square).
     hovered: Option<u64>,
@@ -346,8 +490,9 @@ impl App {
             items: Vec::new(),
             links: Vec::new(),
             groups: Vec::new(),
-            next_id: 1,
+            next_id: session_id_base(),
             pan: Vec2::ZERO,
+            flight: None,
             zoom: 1.0,
             view_init: false,
             canvas_rect: Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)),
@@ -357,6 +502,7 @@ impl App {
             redo: Vec::new(),
             location: None,
             dirty: false,
+            edits: 0,
             pending: None,
             allow_close: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -375,6 +521,8 @@ impl App {
             eraser_radius: 16.0,
             cropping: None,
             title_edit: None,
+            textbox_edit: None,
+            model_renders: HashMap::new(),
             tag_picker: None,
             hovered: None,
             background: BACKGROUNDS[0].1,
@@ -427,13 +575,76 @@ impl App {
     }
 
     fn zoom_at(&mut self, screen: Pos2, factor: f32) {
+        self.flight = None;
         let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         let f = new_zoom / self.zoom;
         self.pan = screen.to_vec2() - (screen.to_vec2() - self.pan) * f;
         self.zoom = new_zoom;
     }
 
+    /// Follow link `link` from the pin that was clicked (its `to` end if `from_to_end`): the
+    /// view glides to the other end, zooming out if that item doesn't fit, and selects it.
+    fn follow_link(&mut self, link: usize, from_to_end: bool) {
+        let Some(l) = self.links.get(link) else {
+            return;
+        };
+        let (target, spot) = if from_to_end { (l.from, l.from_at) } else { (l.to, l.to_at) };
+        let Some(i) = self.items.iter().position(|it| it.id == target) else {
+            return;
+        };
+        let pin = self.items[i].pin_world(spot);
+        let item = self.items[i].world_aabb();
+        let view = self.canvas_rect.shrink(40.0);
+        let mut zoom = self.zoom;
+        if view.is_positive() && item.is_positive() {
+            let fits = (view.width() / item.width()).min(view.height() / item.height());
+            zoom = zoom.min(fits).clamp(MIN_ZOOM, MAX_ZOOM);
+        }
+        // Show the whole item when it fits, else the pin.
+        let focus = if zoom * item.width() <= view.width() && zoom * item.height() <= view.height() {
+            item.center()
+        } else {
+            pin
+        };
+        let pan = self.canvas_rect.center().to_vec2() - focus.to_vec2() * zoom;
+        self.flight = Some(Flight {
+            from: (self.pan, self.zoom),
+            to: (pan, zoom),
+            start: None,
+        });
+        self.deselect_all();
+        self.items[i].selected = true;
+    }
+
+    /// Per frame: move the view along a flight.
+    fn fly(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.flight.as_mut() else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let start = *f.start.get_or_insert(now);
+        let f = *f;
+        let t = ((now - start) / FLIGHT_SECS).clamp(0.0, 1.0) as f32;
+        // Ease in and out; zoom moves in log space so it feels even.
+        let e = t * t * (3.0 - 2.0 * t);
+        let (z0, z1) = (f.from.1.ln(), f.to.1.ln());
+        let zoom = (z0 + (z1 - z0) * e).exp();
+        // Keep the world point at the screen centre moving in a straight line.
+        let c = self.canvas_rect.center().to_vec2();
+        let w0 = (c - f.from.0) / f.from.1;
+        let w1 = (c - f.to.0) / f.to.1;
+        let w = w0 + (w1 - w0) * e;
+        self.zoom = zoom;
+        self.pan = c - w * zoom;
+        if t >= 1.0 {
+            self.flight = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     fn fit_rect(&mut self, r: Rect) {
+        self.flight = None;
         let view = self.canvas_rect.shrink(40.0);
         if !r.is_positive() || !view.is_positive() {
             return;
@@ -512,15 +723,17 @@ impl App {
     /// The pin (link index, is its `to` end) under screen point `s`, topmost first.
     fn hit_pin(&self, s: Pos2) -> Option<(usize, bool)> {
         let r = PIN_PX + 3.0;
-        self.link_lines().into_iter().rev().find_map(|(i, a, b)| {
-            if self.w2s(b).distance(s) <= r {
-                Some((i, true))
-            } else if self.w2s(a).distance(s) <= r {
-                Some((i, false))
-            } else {
-                None
+        // The nearest pin wins: pins of different links often sit close together.
+        let mut best: Option<(f32, usize, bool)> = None;
+        for (i, a, b) in self.link_lines().into_iter().rev() {
+            for (end, to_end) in [(b, true), (a, false)] {
+                let d = self.w2s(end).distance(s);
+                if d <= r && best.is_none_or(|(bd, ..)| d < bd) {
+                    best = Some((d, i, to_end));
+                }
             }
-        })
+        }
+        best.map(|(_, i, to_end)| (i, to_end))
     }
 
     /// Where a pin dropped at `w` on item `idx` goes, in that item's content coordinates.
@@ -745,7 +958,7 @@ impl App {
     }
 
     fn hit_handle(&self, screen: Pos2, mods: Modifiers) -> Option<Handle> {
-        if self.cropping.is_some() {
+        if self.cropping.is_some() || self.textbox_edit.is_some() {
             return None;
         }
         let f = self.selection_frame()?;
@@ -803,7 +1016,13 @@ impl App {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.touch();
+    }
+
+    /// Mark the board changed.
+    fn touch(&mut self) {
         self.dirty = true;
+        self.edits += 1;
     }
 
     fn undo(&mut self) {
@@ -811,7 +1030,7 @@ impl App {
         if let Some(prev) = self.undo.pop() {
             let cur = self.restore(prev);
             self.redo.push(cur);
-            self.dirty = true;
+            self.touch();
         }
     }
 
@@ -820,7 +1039,7 @@ impl App {
         if let Some(next) = self.redo.pop() {
             let cur = self.restore(next);
             self.undo.push(cur);
-            self.dirty = true;
+            self.touch();
         }
     }
 
@@ -836,9 +1055,19 @@ impl App {
 
     // ---------------------------------------------------------------- loading
 
+    /// Load files by type: PDFs show the page picker, pictures are placed as images and
+    /// anything else is attached as a file.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_file_load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, at: Pos2) {
-        let (pdfs, images): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| pdf::is_pdf_path(p));
+        let (pdfs, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| pdf::is_pdf_path(p));
+        let (models, rest): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|p| model::is_model_name(&p.to_string_lossy()));
+        let (images, others): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|p| loader::is_image_name(&p.to_string_lossy()));
+        if !models.is_empty() {
+            self.loading += 1;
+            loader::load_models(models, at, self.tx.clone(), ctx.clone());
+        }
         for p in pdfs {
             self.loading += 1;
             pdf::open(p, at, self.tx.clone(), ctx.clone());
@@ -847,6 +1076,16 @@ impl App {
             self.loading += 1;
             loader::load_files(images, at, Self::max_side(ctx), self.tx.clone(), ctx.clone());
         }
+        if !others.is_empty() {
+            self.start_attach(ctx, others, at);
+        }
+    }
+
+    /// Attach files as they are, whatever their type.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_attach(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, at: Pos2) {
+        self.loading += 1;
+        loader::load_attachments(paths, at, self.tx.clone(), ctx.clone());
     }
 
     fn start_pdf_import(&mut self, ctx: &egui::Context, d: &pdf::ImportDialog, pages: Vec<usize>, dpi: u32) {
@@ -890,6 +1129,10 @@ impl App {
         let id = self.alloc_id();
         let texture = ctx.load_texture(format!("img-{id}"), d.image, opts);
         Arc::new(ImageAsset {
+            hash: d.hash,
+            len: d.bytes.len(),
+            pending: false,
+            name: d.name,
             bytes: d.bytes,
             texture,
             size: vec2(d.orig_size[0] as f32, d.orig_size[1] as f32),
@@ -897,7 +1140,13 @@ impl App {
     }
 
     fn handle_msg(&mut self, ctx: &egui::Context, msg: LoadMsg) {
-        if !matches!(msg, LoadMsg::PdfThumb { .. } | LoadMsg::Exported(_)) {
+        if !matches!(
+            msg,
+            LoadMsg::PdfThumb { .. }
+                | LoadMsg::Exported(_)
+                | LoadMsg::ModelRendered { .. }
+                | LoadMsg::Scene { merge: Some(_), .. }
+        ) {
             self.loading = self.loading.saturating_sub(1);
         }
         match msg {
@@ -940,11 +1189,68 @@ impl App {
                 let assets: Vec<_> = images.into_iter().map(|d| self.make_asset(ctx, d)).collect();
                 self.place_batch(assets, at, layout);
             }
+            LoadMsg::Models { models, at, errors } => {
+                if !errors.is_empty() {
+                    self.set_status(ctx, format!("Failed to load: {}", errors.join("; ")));
+                }
+                self.place_models(models, at);
+            }
+            LoadMsg::ModelRendered { id, key, image } => {
+                let current = self.item_by_id(id).and_then(model_key);
+                if let Some(r) = self.model_renders.get_mut(&id) {
+                    if r.pending == Some(key) {
+                        r.pending = None;
+                    }
+                    // A picture of a view the camera has already left is of no use.
+                    if current == Some(key) {
+                        r.texture.set(image, model_texture_options());
+                        r.key = key;
+                        r.sharp = true;
+                    }
+                }
+            }
+            LoadMsg::Files { files, at, errors } => {
+                if !errors.is_empty() {
+                    self.set_status(ctx, format!("Failed to read: {}", errors.join("; ")));
+                }
+                self.place_files(files, at);
+            }
             LoadMsg::Scene {
                 location,
                 scene,
                 images,
-            } => self.apply_scene(ctx, location, scene, images),
+                image_hashes,
+                image_lens,
+                raw_images,
+                files,
+                merge,
+            } => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = images;
+                    let pics = web_ui::Pictures { hashes: image_hashes, lens: image_lens, raw: raw_images };
+                    match merge {
+                        Some(rev) => self.merge_remote(ctx, location, scene, pics, files, rev),
+                        None => self.open_progressive(ctx, location, scene, pics, files),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = (image_hashes, image_lens, raw_images, merge);
+                    let names = scene.image_names.clone();
+                    let assets = images
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            d.map(|mut d| {
+                                d.name = names.get(i).cloned().unwrap_or_default();
+                                self.make_asset(ctx, d)
+                            })
+                        })
+                        .collect();
+                    self.apply_scene(ctx, location, scene, assets, files)
+                }
+            }
             LoadMsg::Exported(result) => {
                 self.exporting = self.exporting.saturating_sub(1);
                 self.set_status(ctx, result.unwrap_or_else(|e| e));
@@ -956,17 +1262,181 @@ impl App {
     /// Add new images as rows (one row, or a roughly square grid) centered on `at`. Placed in a
     /// group, they join it.
     fn place_batch(&mut self, assets: Vec<Arc<ImageAsset>>, at: Pos2, layout: Layout) {
+        let contents = assets.into_iter().map(|a| (a.size, Content::Image(a))).collect();
+        self.place_contents(contents, at, layout);
+    }
+
+    /// Attach files to the board as file cards around `at`, selected.
+    fn place_files(&mut self, files: Vec<NamedFile>, at: Pos2) {
+        if files.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.deselect_all();
+        let contents = files
+            .into_iter()
+            .map(|f| {
+                let asset = FileAsset { name: f.name, bytes: Arc::new(f.bytes) };
+                (FILE_CARD_SIZE, Content::File(Arc::new(asset)))
+            })
+            .collect();
+        self.place_contents(contents, at, Layout::Grid);
+    }
+
+    /// Put 3D models on the board around `at`, selected.
+    fn place_models(&mut self, models: Vec<(FileAsset, model::Mesh)>, at: Pos2) {
+        if models.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.deselect_all();
+        let contents = models
+            .into_iter()
+            .map(|(file, mesh)| {
+                let data = ModelData { file: Arc::new(file), mesh: Arc::new(mesh), view: model::View::default() };
+                (MODEL_SIZE, Content::Model(data))
+            })
+            .collect();
+        self.place_contents(contents, at, Layout::Grid);
+    }
+
+    /// Keep a picture of every visible model up to date: a quick one rendered right away when
+    /// there is none for its current view, and a sharp one rendered in the background once
+    /// its camera rests.
+    fn update_model_renders(&mut self, ctx: &egui::Context) {
+        let orbiting = match self.drag {
+            Drag::Orbit { id, .. } => Some(id),
+            _ => None,
+        };
+        let live: HashSet<u64> = self.items.iter().filter(|it| it.is_model()).map(|it| it.id).collect();
+        self.model_renders.retain(|id, _| live.contains(id));
+        let view_rect = self.canvas_rect;
+        for it in &self.items {
+            let Content::Model(m) = &it.content else {
+                continue;
+            };
+            let aabb = it.world_aabb();
+            if !Rect::from_two_pos(self.w2s(aabb.min), self.w2s(aabb.max)).intersects(view_rect) {
+                continue;
+            }
+            let key = (Arc::as_ptr(&m.mesh) as usize, m.view.key());
+            let entry = self.model_renders.get(&it.id);
+            let shows = entry.is_some_and(|r| r.key == key);
+            if !shows {
+                let img = model::render(&m.mesh, m.view, MODEL_LIVE_PX, 1);
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    &img,
+                );
+                match self.model_renders.get_mut(&it.id) {
+                    Some(r) => {
+                        r.texture.set(image, model_texture_options());
+                        r.key = key;
+                        r.sharp = false;
+                    }
+                    None => {
+                        let texture = ctx.load_texture(format!("model-{}", it.id), image, model_texture_options());
+                        self.model_renders.insert(it.id, ModelRender { key, texture, sharp: false, pending: None });
+                    }
+                }
+            }
+            let r = self.model_renders.get_mut(&it.id).expect("just made");
+            if !r.sharp && orbiting != Some(it.id) && r.pending != Some(key) {
+                r.pending = Some(key);
+                let side = MODEL_STILL_PX.min(Self::max_side(ctx) as u32);
+                loader::render_model(it.id, key, m.mesh.clone(), m.view, side, self.tx.clone(), ctx.clone());
+            }
+        }
+    }
+
+    /// The "3D view" submenu, for the selected models.
+    fn model_view_menu(&mut self, ui: &mut egui::Ui) {
+        // Shown ticked: the first selected model's settings.
+        let Some(cur) = self.selected().find_map(|it| match &it.content {
+            Content::Model(m) => Some(m.view),
+            _ => None,
+        }) else {
+            return;
+        };
+        if ui.button("Reset view").clicked() {
+            ui.close();
+            self.reset_model_views();
+        }
+        ui.separator();
+        for (name, yaw, pitch) in model::STANDARD_VIEWS {
+            if ui.button(name).clicked() {
+                ui.close();
+                self.change_model_views(|v| v.set_standard(yaw, pitch));
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Display").small().weak());
+        for (d, label, _) in model::Display::ALL {
+            if ui.radio(cur.look.display == d, label).clicked() {
+                self.change_model_views(|v| v.look.display = d);
+            }
+        }
+        ui.menu_button("Lighting", |ui| {
+            for (l, label, _) in model::Lighting::ALL {
+                if ui.radio(cur.look.lighting == l, label).clicked() {
+                    self.change_model_views(|v| v.look.lighting = l);
+                }
+            }
+        });
+        ui.menu_button("Colour", |ui| {
+            for (m, label, _) in model::Material::ALL {
+                if ui.radio(cur.look.material == m, label).clicked() {
+                    self.change_model_views(|v| v.look.material = m);
+                }
+            }
+        });
+    }
+
+    /// Change the camera or look of every selected model (one undo step).
+    fn change_model_views(&mut self, change: impl Fn(&mut model::View)) {
+        let changes = |it: &Item| {
+            it.selected
+                && matches!(&it.content, Content::Model(m) if {
+                    let mut v = m.view;
+                    change(&mut v);
+                    v != m.view
+                })
+        };
+        if !self.items.iter().any(changes) {
+            return;
+        }
+        self.push_undo();
+        for it in self.items.iter_mut().filter(|it| it.selected) {
+            if let Content::Model(m) = &mut it.content {
+                change(&mut m.view);
+            }
+        }
+    }
+
+    /// Put the selected models' cameras back to the starting view (keeping how they're drawn).
+    fn reset_model_views(&mut self) {
+        self.change_model_views(|v| *v = model::View { look: v.look, ..Default::default() });
+    }
+
+
+    /// The model item under `w`, if it is the topmost item there.
+    fn hit_model(&self, w: Pos2) -> Option<usize> {
+        self.hit_item(w).filter(|&i| self.items[i].is_model() && !self.items[i].hit_title(w))
+    }
+
+    /// Place new items of the given local sizes, like `place_batch`.
+    fn place_contents(&mut self, contents: Vec<(Vec2, Content)>, at: Pos2, layout: Layout) {
         let gap = 10.0;
         let cols = match layout {
-            Layout::Row => assets.len(),
-            Layout::Grid => (assets.len() as f32).sqrt().ceil() as usize,
+            Layout::Row => contents.len(),
+            Layout::Grid => (contents.len() as f32).sqrt().ceil() as usize,
         }
         .max(1);
-        let rows: Vec<&[Arc<ImageAsset>]> = assets.chunks(cols).collect();
-        let row_w = |r: &[Arc<ImageAsset>]| {
-            r.iter().map(|a| a.size.x).sum::<f32>() + gap * (r.len() - 1) as f32
+        let rows: Vec<&[(Vec2, Content)]> = contents.chunks(cols).collect();
+        let row_w = |r: &[(Vec2, Content)]| {
+            r.iter().map(|a| a.0.x).sum::<f32>() + gap * (r.len() - 1) as f32
         };
-        let row_h = |r: &[Arc<ImageAsset>]| r.iter().map(|a| a.size.y).fold(0.0, f32::max);
+        let row_h = |r: &[(Vec2, Content)]| r.iter().map(|a| a.0.y).fold(0.0, f32::max);
         let total_w = rows.iter().map(|r| row_w(r)).fold(0.0, f32::max);
         let total_h = rows.iter().map(|r| row_h(r)).sum::<f32>() + gap * (rows.len() - 1) as f32;
         let mut y = at.y - total_h * 0.5;
@@ -974,18 +1444,17 @@ impl App {
         for r in &rows {
             let h = row_h(r);
             let mut x = at.x - total_w * 0.5;
-            for asset in r.iter() {
-                let size = asset.size;
+            for (size, content) in r.iter() {
                 let center = pos2(x + size.x * 0.5, y + h * 0.5);
-                new_items.push((asset.clone(), center, size));
+                new_items.push((content.clone(), center, *size));
                 x += size.x + gap;
             }
             y += h + gap;
         }
         let group = self.groups.iter().rfind(|g| g.rect.contains(at)).map(|g| g.id);
-        for (asset, center, size) in new_items {
+        for (content, center, size) in new_items {
             let id = self.alloc_id();
-            let mut it = Item::new(id, Content::Image(asset), center, size);
+            let mut it = Item::new(id, content, center, size);
             it.selected = true;
             it.group = group;
             self.items.push(it);
@@ -997,7 +1466,9 @@ impl App {
 
     fn clear_scene(&mut self) {
         self.cropping = None;
+        self.model_renders.clear();
         self.title_edit = None;
+        self.textbox_edit = None;
         self.export_mode = false;
         self.export_sets = vec![ExportSet::new("Pages")];
         self.export_set = 0;
@@ -1014,6 +1485,13 @@ impl App {
     }
 
     fn build_scene(&self) -> SceneFile {
+        self.build_scene_with(None)
+    }
+
+    /// With `refs`, pictures and files are saved as references (`@<key>`, for the server)
+    /// and their bytes are listed in `refs` instead, once each.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn build_scene_with(&self, mut refs: Option<&mut Vec<(String, Arc<Vec<u8>>)>>) -> SceneFile {
         let offset = self.pan - self.canvas_rect.center().to_vec2();
         let mut scene = SceneFile::new(
             self.background.to_array(),
@@ -1022,6 +1500,7 @@ impl App {
             ([offset.x, offset.y], self.zoom),
         );
         let mut image_index: HashMap<*const ImageAsset, usize> = HashMap::new();
+        let mut file_index: HashMap<*const FileAsset, usize> = HashMap::new();
         let mut item_index: HashMap<u64, usize> = HashMap::new();
         let group_index: HashMap<u64, usize> =
             self.groups.iter().enumerate().map(|(i, g)| (g.id, i)).collect();
@@ -1029,6 +1508,7 @@ impl App {
             .groups
             .iter()
             .map(|g| SavedGroup {
+                id: Some(g.id),
                 rect: [g.rect.min.x, g.rect.min.y, g.rect.max.x, g.rect.max.y],
                 pad: g.pad,
             })
@@ -1038,7 +1518,21 @@ impl App {
                 Content::Image(a) => {
                     let idx = *image_index
                         .entry(Arc::as_ptr(a))
-                        .or_insert_with(|| scene.add_image(&a.bytes));
+                        .or_insert_with(|| match refs.as_deref_mut() {
+                            Some(r) => {
+                                let key = scene::asset_key(a.hash, a.len);
+                                // A placeholder without bytes came from the server, which has them.
+                                if !a.bytes.is_empty() {
+                                    r.push((key.clone(), a.bytes.clone()));
+                                }
+                                scene.add_image_ref(&key)
+                            }
+                            None => scene.add_image(&a.bytes),
+                        });
+                    if !(a.pending && a.size == crate::item::GUESSED_PICTURE_SIZE) {
+                        scene.note_image_size(idx, a.size);
+                    }
+                    scene.note_image_name(idx, &a.name);
                     let c = it.crop;
                     SavedKind::Image {
                         image: idx,
@@ -1051,9 +1545,45 @@ impl App {
                     width: s.width,
                     size: [it.size.x, it.size.y],
                 },
+                Content::Text(t) => SavedKind::Text {
+                    text: t.text.clone(),
+                    font: t.size,
+                    color: Some(t.color.to_array()),
+                    size: Some([it.size.x, it.size.y]),
+                    bg: t.bg.map(|c| c.to_array()),
+                    wrap: t.wrap,
+                },
+                Content::Model(m) => SavedKind::Model {
+                    file: *file_index
+                        .entry(Arc::as_ptr(&m.file))
+                        .or_insert_with(|| add_file(&mut scene, refs.as_deref_mut(), &m.file.bytes)),
+                    name: m.file.name.clone(),
+                    size: (it.size != MODEL_SIZE).then_some([it.size.x, it.size.y]),
+                    view: {
+                        let mut camera = m.view;
+                        camera.look = model::Look::default();
+                        (camera != model::View::default()).then_some([m.view.yaw, m.view.pitch, m.view.zoom])
+                    },
+                    look: (m.view.look != model::Look::default()).then(|| {
+                        let l = m.view.look;
+                        scene::SavedLook {
+                            display: model::look_name(&model::Display::ALL, l.display).into(),
+                            lighting: model::look_name(&model::Lighting::ALL, l.lighting).into(),
+                            material: model::look_name(&model::Material::ALL, l.material).into(),
+                        }
+                    }),
+                },
+                Content::File(f) => SavedKind::File {
+                    file: *file_index
+                        .entry(Arc::as_ptr(f))
+                        .or_insert_with(|| add_file(&mut scene, refs.as_deref_mut(), &f.bytes)),
+                    name: f.name.clone(),
+                    size: (it.size != FILE_CARD_SIZE).then_some([it.size.x, it.size.y]),
+                },
             };
             item_index.insert(it.id, scene.items.len());
             scene.items.push(SavedItem {
+                id: Some(it.id),
                 center: [it.center.x, it.center.y],
                 scale: it.scale,
                 rotation: it.rotation,
@@ -1071,6 +1601,7 @@ impl App {
             .iter()
             .filter_map(|l| {
                 Some(SavedLink {
+                    id: Some(l.id),
                     from: *item_index.get(&l.from)?,
                     to: *item_index.get(&l.to)?,
                     from_at: Some([l.from_at.x, l.from_at.y]),
@@ -1097,23 +1628,36 @@ impl App {
         scene
     }
 
-    fn apply_scene(
+    /// Make a board's contents from a saved scene, without touching the open board.
+    /// `assets` are the scene's pictures, by index (`None` for one that couldn't be loaded).
+    fn build_from_scene(
         &mut self,
-        ctx: &egui::Context,
-        location: Location,
         scene: SceneFile,
-        images: Vec<Option<Decoded>>,
-    ) {
-        self.clear_scene();
-        let assets: Vec<Option<Arc<ImageAsset>>> = images
-            .into_iter()
-            .map(|d| d.map(|d| self.make_asset(ctx, d)))
-            .collect();
-        for g in &scene.groups {
-            let id = self.alloc_id();
+        assets: Vec<Option<Arc<ImageAsset>>>,
+        files: Vec<Arc<Vec<u8>>>,
+    ) -> Built {
+        // Copies of an attachment share its bytes, as they did when saved.
+        let mut file_assets: HashMap<(usize, String), Arc<FileAsset>> = HashMap::new();
+        // Each model file is parsed once, however many copies of it the board has.
+        let mut meshes: HashMap<*const Vec<u8>, Result<Arc<model::Mesh>, ()>> = HashMap::new();
+        // Saved ids are kept, so copies of the board in other browsers agree on them; boards
+        // from before ids were saved get ones from their position, for the same reason.
+        let mut used: HashSet<u64> = HashSet::new();
+        let mut take_id = |saved: Option<u64>, legacy: u64, this: &mut Self| match saved {
+            Some(id) if id != 0 && used.insert(id) => id,
+            None if used.insert(legacy) => legacy,
+            _ => {
+                let id = this.alloc_id();
+                used.insert(id);
+                id
+            }
+        };
+        let mut groups = Vec::new();
+        for (i, g) in scene.groups.iter().enumerate() {
+            let id = take_id(g.id, LEGACY_GROUP_IDS + i as u64, self);
             let [x0, y0, x1, y1] = g.rect;
             let rect = Rect::from_two_pos(pos2(x0, y0), pos2(x1, y1));
-            self.groups.push(Group {
+            groups.push(Group {
                 id,
                 // A broken border is rebuilt around its items.
                 rect: if rect.is_finite() { rect } else { Rect::NOTHING },
@@ -1122,11 +1666,16 @@ impl App {
             });
         }
         let mut missing = 0;
-        // Items this version no longer supports (e.g. text notes from older boards).
+        // Items of kinds this version doesn't know.
         let mut skipped = 0;
-        // New item id for each saved item index, for reconnecting links.
+        let size_or = |s: Option<[f32; 2]>, d: Vec2| match s {
+            Some([w, h]) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => vec2(w, h),
+            _ => d,
+        };
+        // Item id for each saved item index, for reconnecting links.
         let mut ids: Vec<Option<u64>> = Vec::with_capacity(scene.items.len());
-        for s in scene.items {
+        let mut items: Vec<Item> = Vec::with_capacity(scene.items.len());
+        for (index, s) in scene.items.into_iter().enumerate() {
             ids.push(None);
             let center = pos2(s.center[0], s.center[1]);
             let mut crop_rect = FULL_CROP;
@@ -1149,6 +1698,74 @@ impl App {
                     skipped += 1;
                     continue;
                 }
+                // Notes from older boards: text on their paper colour, wrapped to the note.
+                SavedKind::Note { text, color: c, size } => {
+                    let bg = c.map(color).unwrap_or(NOTE_COLORS[0]);
+                    let size = size_or(size, NOTE_SIZE);
+                    let mut t = TextData::new(text, NOTE_FONT, ink_on(bg));
+                    t.bg = Some(bg);
+                    t.wrap = Some((size.x - TEXT_BG_PAD * 2.0).max(NOTE_FONT));
+                    (Content::Text(t), size)
+                }
+                SavedKind::Text { text, font, color: c, size, bg, wrap } => {
+                    let font = if font.is_finite() && font > 0.0 { font.min(2000.0) } else { DEFAULT_TEXT_SIZE };
+                    let mut t = TextData::new(text, font, c.map(color).unwrap_or(INK_COLORS[0]));
+                    t.bg = bg.map(color);
+                    t.wrap = wrap.filter(|w| w.is_finite() && *w > 0.0);
+                    let default = vec2(font * 4.0, font * 1.3) + Vec2::splat(t.pad() * 2.0);
+                    (Content::Text(t), size_or(size, default))
+                }
+                SavedKind::Model { file, name, size, view, look } => {
+                    let parsed = files.get(file).map(|bytes| {
+                        let mesh = meshes
+                            .entry(Arc::as_ptr(bytes))
+                            .or_insert_with(|| model::parse_stl(bytes).map(Arc::new).map_err(|_| ()))
+                            .clone();
+                        (bytes, mesh)
+                    });
+                    match parsed {
+                        Some((bytes, Ok(mesh))) => {
+                            let asset = file_assets
+                                .entry((file, name.clone()))
+                                .or_insert_with(|| Arc::new(FileAsset { name, bytes: bytes.clone() }))
+                                .clone();
+                            let mut v = model::View::default();
+                            if let Some([yaw, pitch, zoom]) = view.filter(|v| v.iter().all(|x| x.is_finite())) {
+                                v = model::View { yaw, pitch, zoom: 1.0, look: model::Look::default() };
+                                v.orbit(0.0, 0.0);
+                                v.zoom_by(zoom);
+                            }
+                            if let Some(l) = look {
+                                v.look = model::Look {
+                                    display: model::look_from(&model::Display::ALL, &l.display),
+                                    lighting: model::look_from(&model::Lighting::ALL, &l.lighting),
+                                    material: model::look_from(&model::Material::ALL, &l.material),
+                                };
+                            }
+                            (
+                                Content::Model(ModelData { file: asset, mesh, view: v }),
+                                size_or(size, MODEL_SIZE),
+                            )
+                        }
+                        _ => {
+                            missing += 1;
+                            continue;
+                        }
+                    }
+                }
+                SavedKind::File { file, name, size } => match files.get(file) {
+                    Some(bytes) => {
+                        let asset = file_assets
+                            .entry((file, name.clone()))
+                            .or_insert_with(|| Arc::new(FileAsset { name, bytes: bytes.clone() }))
+                            .clone();
+                        (Content::File(asset), size_or(size, FILE_CARD_SIZE))
+                    }
+                    None => {
+                        missing += 1;
+                        continue;
+                    }
+                },
                 SavedKind::Stroke {
                     points,
                     color: c,
@@ -1163,7 +1780,7 @@ impl App {
                     vec2(size[0], size[1]),
                 ),
             };
-            let id = self.alloc_id();
+            let id = take_id(s.id, LEGACY_ITEM_IDS + index as u64, self);
             let mut it = Item::new(id, content, center, size);
             it.scale = s.scale;
             it.rotation = s.rotation;
@@ -1173,13 +1790,11 @@ impl App {
             it.title = s.title;
             it.title_edge = s.title_edge % 4;
             it.tag = s.tag.map(color);
-            it.group = s.group.and_then(|g| self.groups.get(g)).map(|g| g.id);
+            it.group = s.group.and_then(|g| groups.get(g)).map(|g| g.id);
             *ids.last_mut().unwrap() = Some(id);
-            self.items.push(it);
+            items.push(it);
         }
-        self.tidy_groups();
         let id_at = |i: usize| ids.get(i).copied().flatten();
-        let items = &self.items;
         // Older boards have no pin positions: pin to the item's center.
         let spot = |id: u64, at: Option<[f32; 2]>| {
             let it = items.iter().find(|it| it.id == id)?;
@@ -1188,23 +1803,26 @@ impl App {
                 None => it.world_to_content(it.center),
             })
         };
-        self.links = scene
-            .links
-            .iter()
-            .filter_map(|l| {
-                let (from, to) = (id_at(l.from)?, id_at(l.to)?);
-                Some(Link {
-                    from,
-                    to,
-                    from_at: spot(from, l.from_at)?,
-                    to_at: spot(to, l.to_at)?,
-                    color: color(l.color),
-                    arrow: l.arrow,
-                    selected: false,
-                })
-            })
-            .collect();
-        let sets: Vec<ExportSet> = scene
+        let mut links = Vec::new();
+        for (i, l) in scene.links.iter().enumerate() {
+            let (Some(from), Some(to)) = (id_at(l.from), id_at(l.to)) else {
+                continue;
+            };
+            let (Some(from_at), Some(to_at)) = (spot(from, l.from_at), spot(to, l.to_at)) else {
+                continue;
+            };
+            links.push(Link {
+                id: take_id(l.id, LEGACY_LINK_IDS + i as u64, self),
+                from,
+                to,
+                from_at,
+                to_at,
+                color: color(l.color),
+                arrow: l.arrow,
+                selected: false,
+            });
+        }
+        let export_sets: Vec<ExportSet> = scene
             .export_sets
             .into_iter()
             .map(|s| ExportSet {
@@ -1218,14 +1836,40 @@ impl App {
                 opts: s.options,
             })
             .collect();
-        if !sets.is_empty() {
-            self.export_set = scene.export_set.min(sets.len() - 1);
-            self.export_sets = sets;
+        let export_sets = if export_sets.is_empty() { vec![ExportSet::new("Pages")] } else { export_sets };
+        Built {
+            export_set: scene.export_set.min(export_sets.len() - 1),
+            snap: Snapshot { items, links, groups, export_sets },
+            background: color(scene.background),
+            grid: scene.grid,
+            grid_size: scene.grid_size.unwrap_or(DEFAULT_GRID).clamp(1.0, 2000.0),
+            view: scene.view,
+            missing,
+            skipped,
         }
-        self.background = color(scene.background);
-        self.grid = scene.grid;
-        self.grid_size = scene.grid_size.unwrap_or(DEFAULT_GRID).clamp(1.0, 2000.0);
-        match scene.view {
+    }
+
+    fn apply_scene(
+        &mut self,
+        ctx: &egui::Context,
+        location: Location,
+        scene: SceneFile,
+        assets: Vec<Option<Arc<ImageAsset>>>,
+        files: Vec<Arc<Vec<u8>>>,
+    ) {
+        self.clear_scene();
+        let built = self.build_from_scene(scene, assets, files);
+        let (missing, skipped) = (built.missing, built.skipped);
+        self.items = built.snap.items;
+        self.links = built.snap.links;
+        self.groups = built.snap.groups;
+        self.export_sets = built.snap.export_sets;
+        self.export_set = built.export_set;
+        self.tidy_groups();
+        self.background = built.background;
+        self.grid = built.grid;
+        self.grid_size = built.grid_size;
+        match built.view {
             Some((offset, zoom)) => {
                 self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
                 self.pan = self.canvas_rect.center().to_vec2() + vec2(offset[0], offset[1]);
@@ -1234,14 +1878,16 @@ impl App {
         }
         let mut msg = format!("Opened {}", location.file_name());
         if missing > 0 {
-            msg += &format!(" · {missing} image(s) could not be decoded");
+            msg += &format!(" · {missing} image(s) or file(s) could not be loaded");
         }
         if skipped > 0 {
-            msg += &format!(" · {skipped} unsupported item(s) skipped (e.g. text notes)");
+            msg += &format!(" · {skipped} unsupported item(s) skipped");
         }
         self.set_status(ctx, msg);
         self.location = Some(location);
         self.dirty = false;
+        #[cfg(target_arch = "wasm32")]
+        self.web_board_opened();
     }
 
     /// Returns true if the board was saved.
@@ -1283,15 +1929,60 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn import_dialog(&mut self, ctx: &egui::Context) {
+        let mut exts: Vec<&str> = loader::IMAGE_EXTENSIONS.to_vec();
+        exts.push("pdf");
+        exts.extend(model::MODEL_EXTENSIONS);
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter(
-                "Images & PDFs",
-                &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "pdf"],
-            )
+            .add_filter("Images, PDFs & 3D models", &exts)
+            .add_filter("All files (others are attached)", &["*"])
             .pick_files()
         {
             let at = self.s2w(self.canvas_rect.center());
             self.start_file_load(ctx, paths, at);
+        }
+    }
+
+    /// Pick files of any type to attach to the board as they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attach_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(paths) = rfd::FileDialog::new().set_title("Attach files").pick_files() {
+            let at = self.s2w(self.canvas_rect.center());
+            self.start_attach(ctx, paths, at);
+        }
+    }
+
+    /// Open an attached file with the program the system uses for its type. The file is
+    /// written to a temporary folder first.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_attachment(&mut self, ctx: &egui::Context, f: &FileAsset) {
+        let dir = std::env::temp_dir().join("rifref-attachments").join(format!(
+            "{:016x}",
+            Arc::as_ptr(&f.bytes) as usize as u64 ^ std::process::id() as u64
+        ));
+        let path = dir.join(safe_file_name(&f.name));
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, f.bytes.as_slice()))
+            .map_err(|e| e.to_string())
+            .and_then(|()| open_with_system(&path));
+        match result {
+            Ok(()) => self.set_status(ctx, format!("Opened {}", f.name)),
+            Err(e) => self.set_status(ctx, format!("Could not open {}: {e}", f.name)),
+        }
+    }
+
+    /// Save a copy of an attached file where the user chooses.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_attachment(&mut self, ctx: &egui::Context, f: &FileAsset) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save attachment")
+            .set_file_name(safe_file_name(&f.name))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, f.bytes.as_slice()) {
+            Ok(()) => self.set_status(ctx, format!("Saved {}", path.display())),
+            Err(e) => self.set_status(ctx, format!("Save failed: {e}")),
         }
     }
 
@@ -1309,7 +2000,11 @@ impl App {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            Some(Pending::New) => self.clear_scene(),
+            Some(Pending::New) => {
+                self.clear_scene();
+                #[cfg(target_arch = "wasm32")]
+                self.web_new_board();
+            }
             Some(Pending::Open(req)) => self.open_board(ctx, req),
             None => {}
         }
@@ -1397,7 +2092,10 @@ impl App {
                 })
             })
             .collect();
-        self.links.extend(copied);
+        for mut l in copied {
+            l.id = self.alloc_id();
+            self.links.push(l);
+        }
     }
 
     fn flip(&mut self, horizontal: bool) {
@@ -1588,12 +2286,265 @@ impl App {
         });
     }
 
-    /// Title the single selected image (T / F2 / menu).
+    /// Title the single selected card: an image, text or file (T / F2 / menu).
     fn title_selected(&mut self, ctx: &egui::Context) {
-        match self.single_selected_image() {
+        match self.single_selected_card() {
             Some(i) => self.start_title_edit(i),
-            None => self.set_status(ctx, "Select a single image to give it a title"),
+            None => self.set_status(ctx, "Select a single image, text or file to give it a title"),
         }
+    }
+
+    /// The only selected item, if it is anything but a stroke.
+    fn single_selected_card(&self) -> Option<usize> {
+        let mut sel = (0..self.items.len()).filter(|&i| self.items[i].selected);
+        let i = sel.next()?;
+        (sel.next().is_none() && !self.items[i].is_stroke()).then_some(i)
+    }
+
+    /// The attached file of the only selected item, if it is a file card.
+    fn single_selected_file(&self) -> Option<Arc<FileAsset>> {
+        match &self.items[self.single_selected_card()?].content {
+            Content::File(f) => Some(f.clone()),
+            Content::Model(m) => Some(m.file.clone()),
+            _ => None,
+        }
+    }
+
+    /// The only selected item, if it is a picture: its original file, named after its title.
+    /// `Err` while the picture is still loading.
+    fn single_selected_picture(&self) -> Option<Result<FileAsset, ()>> {
+        let it = &self.items[self.single_selected_card()?];
+        let Content::Image(a) = &it.content else {
+            return None;
+        };
+        if a.bytes.is_empty() {
+            return Some(Err(()));
+        }
+        Some(Ok(FileAsset { name: picture_file_name(&a.name, &it.title, &a.bytes), bytes: a.bytes.clone() }))
+    }
+
+    /// Copy the text of the only selected text box (without its markup).
+    fn copy_note_text(&mut self, ctx: &egui::Context) -> bool {
+        let Some(i) = self.single_selected_card() else {
+            return false;
+        };
+        let text = match &self.items[i].content {
+            Content::Text(t) => plain_text(&t.text),
+            _ => return false,
+        };
+        ctx.copy_text(text);
+        self.set_status(ctx, "Copied the text");
+        true
+    }
+
+    // ------------------------------------------------------------- free text
+
+    /// Ink for new text: light on a dark board, dark on a light one.
+    fn default_text_color(&self) -> Color32 {
+        let b = self.background;
+        if b.r() as u32 + b.g() as u32 + b.b() as u32 > 382 {
+            INK_COLORS[1]
+        } else {
+            INK_COLORS[0]
+        }
+    }
+
+    /// Start a text box whose text begins at `at` (world), and open the editor on it.
+    fn add_text(&mut self, at: Pos2) {
+        self.add_text_with(None, at, String::new(), None, None);
+    }
+
+    /// Text on a background, wrapping like a sticky note (M).
+    fn add_text_on_background(&mut self, at: Pos2) {
+        self.add_text_with(None, at, String::new(), Some(NOTE_COLORS[0]), Some(NOTE_WRAP));
+    }
+
+    /// Add text at `at` (world, its top-left), selected. With no text the editor opens on it;
+    /// with text (pasted) it is sized to fit, which needs `ctx`.
+    pub(crate) fn add_text_with(&mut self, ctx: Option<&egui::Context>, at: Pos2, text: String, bg: Option<Color32>, wrap: Option<f32>) {
+        self.finish_crop();
+        self.commit_title();
+        self.push_undo();
+        self.deselect_all();
+        let id = self.alloc_id();
+        let scale = (1.0 / self.zoom).clamp(0.05, 20.0);
+        let color = match bg {
+            Some(b) => ink_on(b),
+            None => self.default_text_color(),
+        };
+        let size = if bg.is_some() { DEFAULT_NOTE_TEXT_SIZE } else { DEFAULT_TEXT_SIZE };
+        let mut data = TextData::new(text.clone(), size, color);
+        data.bg = bg;
+        data.wrap = wrap;
+        let pad = data.pad();
+        let width = wrap.unwrap_or(size * 4.0);
+        let box_size = vec2(width, size * 1.3) + Vec2::splat(pad * 2.0);
+        let mut it = Item::new(id, Content::Text(data), at + box_size * scale * 0.5 - Vec2::splat(pad * scale), box_size);
+        it.scale = scale;
+        it.selected = true;
+        it.group = self.groups.iter().rfind(|g| g.rect.contains(at)).map(|g| g.id);
+        if let Some(ctx) = ctx {
+            fit_text_box(ctx, &mut it);
+        }
+        self.items.push(it);
+        self.tidy_groups();
+        if text.trim().is_empty() {
+            self.textbox_edit = Some(TextBoxEdit { id, text: String::new(), size, color, focus: true, fresh: true, wrap });
+        }
+    }
+
+    /// Give the selected text a background (or take it away).
+    fn set_text_bg(&mut self, bg: Option<Color32>) {
+        let hit = |it: &Item| it.selected && matches!(&it.content, Content::Text(t) if t.bg != bg);
+        if !self.items.iter().any(hit) {
+            return;
+        }
+        self.push_undo();
+        for it in self.items.iter_mut().filter(|it| it.selected) {
+            let Content::Text(t) = &mut it.content else {
+                continue;
+            };
+            let old_pad = t.pad();
+            t.bg = bg;
+            // Keep the text readable on its new background.
+            if let Some(b) = bg {
+                if !readable(t.color, b) {
+                    t.color = ink_on(b);
+                }
+            }
+            // The box grows or shrinks by the change in padding, keeping the text in place.
+            let d = t.pad() - old_pad;
+            it.size += Vec2::splat(d * 2.0);
+        }
+    }
+
+    fn start_text_edit(&mut self, idx: usize) {
+        self.finish_crop();
+        self.commit_title();
+        let it = &self.items[idx];
+        if let Content::Text(t) = &it.content {
+            self.textbox_edit = Some(TextBoxEdit {
+                id: it.id,
+                text: t.text.clone(),
+                size: t.size,
+                color: t.color,
+                focus: true,
+                fresh: false,
+                wrap: t.wrap,
+            });
+        }
+    }
+
+    /// Apply the text being edited. An emptied text box is removed.
+    fn commit_textbox(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.textbox_edit.take() else {
+            return;
+        };
+        let Some(i) = self.items.iter().position(|it| it.id == edit.id) else {
+            return;
+        };
+        let text = edit.text.trim_end().to_string();
+        if text.trim().is_empty() {
+            if edit.fresh {
+                self.undo.pop();
+            } else {
+                self.push_undo();
+            }
+            self.items.remove(i);
+            self.prune_links();
+            self.tidy_groups();
+            return;
+        }
+        let Content::Text(t) = &self.items[i].content else {
+            return;
+        };
+        if !edit.fresh && t.text == text && t.size == edit.size && t.color == edit.color && t.wrap == edit.wrap {
+            return;
+        }
+        if !edit.fresh {
+            self.push_undo();
+        }
+        if let Content::Text(t) = &mut self.items[i].content {
+            t.text = text;
+            t.size = edit.size;
+            t.color = edit.color;
+            t.wrap = edit.wrap;
+        }
+        fit_text_box(ctx, &mut self.items[i]);
+    }
+
+    fn cancel_textbox(&mut self) {
+        if let Some(edit) = self.textbox_edit.take() {
+            if edit.fresh {
+                if let Some(i) = self.items.iter().position(|it| it.id == edit.id) {
+                    self.items.remove(i);
+                    self.undo.pop();
+                    self.tidy_groups();
+                }
+            }
+        }
+    }
+
+    /// The link under `w` on free text: its address.
+    fn link_at(&self, ctx: &egui::Context, w: Pos2) -> Option<String> {
+        let i = self.hit_item(w).filter(|&i| self.items[i].is_text())?;
+        let it = &self.items[i];
+        let Content::Text(t) = &it.content else {
+            return None;
+        };
+        if !t.text.contains("](") {
+            return None;
+        }
+        // In the text's own frame: upright, from its top-left corner, in local board units.
+        let p = rotate(w - it.center, -it.rotation) / it.scale + it.size * 0.5 - Vec2::splat(t.pad());
+        let (mut job, links) = rich_job_links(&t.text, t.size, t.color, false);
+        if let Some(wrap) = t.wrap {
+            job.wrap.max_width = wrap;
+        }
+        let g = ctx.fonts_mut(|f| f.layout_job(job));
+        links.into_iter().find_map(|(range, url)| {
+            let a = g.pos_from_cursor(egui::text::CCursor::new(range.start));
+            let b = g.pos_from_cursor(egui::text::CCursor::new(range.end));
+            Rect::from_min_max(pos2(a.min.x, a.min.y), pos2(b.max.x, a.max.y.max(b.max.y)))
+                .contains(p.to_pos2())
+                .then_some(url)
+        })
+    }
+
+    /// Open a link from a board, if it is a web or mail address.
+    fn open_link(&mut self, ctx: &egui::Context, url: &str) {
+        if rich::is_safe_url(url) {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        } else {
+            self.set_status(ctx, format!("Not opened: only web and mail links open ({url})"));
+        }
+    }
+
+    /// Make the selection of the text field a link and select its address to type over.
+    fn insert_link(ctx: &egui::Context, id: Id, text: &mut String) {
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        let chars = text.chars().count();
+        let (a, b) = match state.cursor.char_range() {
+            Some(r) => {
+                let (x, y) = (r.primary.index.min(chars), r.secondary.index.min(chars));
+                (x.min(y), x.max(y))
+            }
+            None => (chars, chars),
+        };
+        let byte = |c: usize| text.char_indices().nth(c).map(|(i, _)| i).unwrap_or(text.len());
+        let (new, sel) = rich::make_link(text, byte(a)..byte(b));
+        let char_at = |i: usize| new[..i].chars().count();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(char_at(sel.start)),
+            egui::text::CCursor::new(char_at(sel.end)),
+        )));
+        *text = new;
+        state.store(ctx, id);
+    }
+
+    /// The only selected item, if it is free text.
+    fn single_selected_text(&self) -> Option<usize> {
+        self.single_selected_card().filter(|&i| self.items[i].is_text())
     }
 
     fn commit_title(&mut self) {
@@ -1696,7 +2647,9 @@ impl App {
     fn add_link(&mut self, from: u64, from_at: Pos2, to: u64, to_at: Pos2) {
         self.push_undo();
         self.deselect_all();
+        let id = self.alloc_id();
         self.links.push(Link {
+            id,
             from,
             to,
             from_at,
@@ -1744,7 +2697,7 @@ impl App {
         let g = g.clamp(1.0, 2000.0);
         if g != self.grid_size {
             self.grid_size = g;
-            self.dirty = true;
+            self.touch();
         }
     }
 
@@ -2373,7 +3326,8 @@ impl App {
                 self.request(ctx, Pending::Open(Some(s)));
             }
         } else {
-            self.set_status(ctx, "Nothing to paste: the clipboard has no image or image file");
+            // Plain text becomes a text box, wrapped to a readable width.
+            self.add_text_with(Some(ctx), at, text, None, Some(PASTE_WRAP));
         }
     }
 
@@ -2381,7 +3335,10 @@ impl App {
     fn selected_image_pixels(&self) -> Option<Result<image::RgbaImage, String>> {
         let it = self
             .selected()
-            .find(|i| matches!(i.content, Content::Image(_)))?;
+            .find(|i| matches!(i.content, Content::Image(_) | Content::Model(_)))?;
+        if let Content::Model(m) = &it.content {
+            return Some(Ok(model::render(&m.mesh, m.view, MODEL_STILL_PX, 2)));
+        }
         let Content::Image(a) = &it.content else {
             return None;
         };
@@ -2402,11 +3359,12 @@ impl App {
         }))
     }
 
-    /// Copies the first selected image (cropped) to the system clipboard.
+    /// Copies the first selected image (cropped), or the selected text, to the system
+    /// clipboard.
     #[cfg(not(target_arch = "wasm32"))]
     fn copy(&mut self, ctx: &egui::Context) -> bool {
         let Some(pixels) = self.selected_image_pixels() else {
-            return false;
+            return self.copy_note_text(ctx);
         };
         let result = pixels.and_then(|rgba| {
             let data = arboard::ImageData {
@@ -2532,6 +3490,25 @@ impl App {
             }
         } else if k(none, Key::C) {
             self.start_crop(ctx);
+        } else if !self.export_mode {
+            if let Some(i) = self.single_selected_text() {
+                if k(none, Key::Enter) {
+                    self.start_text_edit(i);
+                }
+            } else if let Some(f) = self.single_selected_file() {
+                if k(none, Key::Enter) {
+                    self.open_attachment(ctx, &f);
+                }
+            }
+        }
+        if k(none, Key::M) && !self.export_mode {
+            let at = self.cursor_world(ctx);
+            self.add_text_on_background(at);
+            // The M keypress also arrives as typed text; keep it out of the text.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
+        }
+        if k(none, Key::U) {
+            self.attach_dialog(ctx);
         }
 
         if k(cmd_shift, Key::Z) || k(cmd, Key::Y) {
@@ -2617,6 +3594,9 @@ impl App {
         }
         if k(none, Key::L) {
             self.set_tool(Tool::Link);
+        }
+        if k(Modifiers::SHIFT, Key::T) {
+            self.set_tool(Tool::Text);
         }
         if k(none, Key::T) || k(none, Key::F2) {
             self.title_selected(ctx);
@@ -2722,7 +3702,7 @@ impl App {
             }
             Tool::Link => {
                 if let Some((link, to_end)) = self.hit_pin(origin) {
-                    self.drag = Drag::Pin { link, to_end, at: w };
+                    self.drag = Drag::Pin { link, to_end, at: w, start: w };
                 } else if let Some(i) = self.hit_item(w) {
                     self.drag = Drag::Link {
                         from: self.items[i].id,
@@ -2731,11 +3711,21 @@ impl App {
                     };
                 }
             }
+            Tool::Text => {}
+            Tool::Select if mods.alt && self.hit_model(w).is_some() => {
+                let i = self.hit_model(w).unwrap();
+                self.push_undo();
+                if !self.items[i].selected {
+                    self.deselect_all();
+                    self.items[i].selected = true;
+                }
+                self.drag = Drag::Orbit { id: self.items[i].id, last: origin };
+            }
             Tool::Select => {
                 let handle = self.hit_handle(origin, mods);
                 let pin = self.hit_pin(origin);
                 if let (None, Some((link, to_end))) = (handle, pin) {
-                    self.drag = Drag::Pin { link, to_end, at: w };
+                    self.drag = Drag::Pin { link, to_end, at: w, start: w };
                 } else if let Some(h) = handle {
                     let frame = self.selection_frame().expect("handle implies selection");
                     let corners = frame.corners();
@@ -2812,6 +3802,25 @@ impl App {
     }
 
     fn continue_drag(&mut self, pos: Pos2, mods: Modifiers) {
+        if let Drag::Orbit { id, last } = &mut self.drag {
+            let d = pos - *last;
+            *last = pos;
+            let id = *id;
+            if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+                // Undo the item's rotation and flips, so dragging right turns the model right.
+                let mut d = rotate(d, -it.rotation);
+                if it.flip_x {
+                    d.x = -d.x;
+                }
+                if it.flip_y {
+                    d.y = -d.y;
+                }
+                if let Content::Model(m) = &mut it.content {
+                    m.view.orbit(d.x, d.y);
+                }
+            }
+            return;
+        }
         let w = self.s2w(pos);
         let zoom = self.zoom;
         let grid = self.grid_size;
@@ -2842,7 +3851,7 @@ impl App {
             return;
         }
         match &mut self.drag {
-            Drag::None | Drag::Crop { .. } | Drag::RegionEdit { .. } => {}
+            Drag::None | Drag::Crop { .. } | Drag::RegionEdit { .. } | Drag::Orbit { .. } => {}
             Drag::Pan { last } => {
                 self.pan += pos - *last;
                 *last = pos;
@@ -2962,11 +3971,16 @@ impl App {
                 Some(_) => self.set_status(ctx, "Drop the link on a different item"),
                 None => {}
             },
-            Drag::Pin { link, to_end, at } => {
+            Drag::Pin { link, to_end, at, start } => {
                 let Some(l) = self.links.get(link) else {
                     return;
                 };
                 let other = if to_end { l.from } else { l.to };
+                // A click on a pin (no drag): go to the other end.
+                if (at - start).length() * self.zoom < PIN_CLICK_PX {
+                    self.follow_link(link, to_end);
+                    return;
+                }
                 match self.hit_item(at) {
                     Some(i) if self.items[i].id != other => {
                         let (id, spot) = (self.items[i].id, self.pin_spot(i, at));
@@ -3018,6 +4032,13 @@ impl App {
                 return;
             }
         }
+        // A click on a pin follows its link to the other end.
+        if matches!(self.tool, Tool::Select | Tool::Link) && !mods.shift && !mods.command {
+            if let Some((link, to_end)) = self.hit_pin(self.w2s(w)) {
+                self.follow_link(link, to_end);
+                return;
+            }
+        }
         match self.tool {
             // Links are selected by clicking them, with the Select or the Link tool.
             Tool::Select | Tool::Link if self.hit_link_on_top(w).is_some() => {
@@ -3053,6 +4074,21 @@ impl App {
                 let w = if mods.shift { snap(w, self.grid_size) } else { w };
                 self.commit_stroke(vec![w]);
             }
+            Tool::Text => {
+                match self.hit_item(w).filter(|&i| self.items[i].is_text()) {
+                    Some(i) => {
+                        self.deselect_all();
+                        self.items[i].selected = true;
+                        self.start_text_edit(i);
+                    }
+                    None => {
+                        let w = if mods.shift { snap(w, self.grid_size) } else { w };
+                        self.add_text(w);
+                    }
+                }
+                // One click, one text box: back to selecting.
+                self.tool = Tool::Select;
+            }
             Tool::Eraser => {
                 self.push_undo();
                 if !self.erase_at(w, self.eraser_radius / self.zoom) {
@@ -3062,7 +4098,7 @@ impl App {
         }
     }
 
-    fn double_click(&mut self, w: Pos2) {
+    fn double_click(&mut self, ctx: &egui::Context, w: Pos2) {
         if self.export_mode {
             return;
         }
@@ -3075,6 +4111,13 @@ impl App {
         }
         match self.hit_item(w) {
             Some(i) if self.items[i].hit_title(w) => self.start_title_edit(i),
+            Some(i) if self.items[i].is_text() => self.start_text_edit(i),
+            Some(i) if matches!(self.items[i].content, Content::File(_)) => {
+                if let Content::File(f) = &self.items[i].content {
+                    let f = f.clone();
+                    self.open_attachment(ctx, &f);
+                }
+            }
             Some(i) => {
                 let r = self.items[i].world_aabb();
                 self.fit_rect(r);
@@ -3111,8 +4154,19 @@ impl App {
         });
         let space = space && !ctx.wants_keyboard_input();
 
-        // Zoom towards the cursor.
-        if resp.hovered() {
+        // Alt+scroll over a model moves its camera closer or further.
+        let model_under = hover
+            .filter(|_| mods.alt && self.tool == Tool::Select && !self.export_mode)
+            .and_then(|p| self.hit_model(self.s2w(p)));
+        if let Some(i) = model_under.filter(|_| resp.hovered()) {
+            let factor = if zoom_delta != 1.0 { zoom_delta } else { (scroll.y * 0.0025).exp() };
+            if factor != 1.0 {
+                if let Content::Model(m) = &mut self.items[i].content {
+                    m.view.zoom_by(factor);
+                    self.touch();
+                }
+            }
+        } else if resp.hovered() {
             let factor = if zoom_delta != 1.0 {
                 zoom_delta
             } else {
@@ -3133,6 +4187,7 @@ impl App {
                 || resp.dragged_by(PointerButton::Secondary)
                 || (space && resp.dragged_by(PointerButton::Primary))
             {
+                self.flight = None;
                 self.drag = Drag::Pan { last: origin };
             } else if resp.dragged_by(PointerButton::Primary) {
                 self.begin_primary_drag(origin, mods);
@@ -3165,8 +4220,13 @@ impl App {
         }
         if let Some(p) = pointer {
             let w = self.s2w(p);
+            let link = (self.tool == Tool::Select && !self.export_mode)
+                .then(|| self.link_at(&ctx, w))
+                .flatten();
             if resp.double_clicked() && self.tool == Tool::Select {
-                self.double_click(w);
+                self.double_click(&ctx, w);
+            } else if resp.clicked() && mods.command && link.is_some() {
+                self.open_link(&ctx, &link.unwrap());
             } else if resp.clicked() {
                 self.click(w, mods);
             }
@@ -3189,6 +4249,13 @@ impl App {
                 }
             }
         }
+        let hover_link = hover
+            .filter(|_| self.tool == Tool::Select && !self.export_mode && matches!(self.drag, Drag::None))
+            .and_then(|p| self.link_at(&ctx, self.s2w(p)));
+        let resp = match &hover_link {
+            Some(url) => resp.on_hover_text_at_pointer(format!("{url}\nCtrl+click to open")),
+            None => resp,
+        };
         resp.context_menu(|ui| self.context_menu(ui, &ctx));
 
         // Cursor.
@@ -3196,8 +4263,12 @@ impl App {
             let on_pin = self.tool != Tool::Pen
                 && self.tool != Tool::Eraser
                 && hover.is_some_and(|p| self.hit_pin(p).is_some());
-            let icon = if matches!(self.drag, Drag::Pan { .. } | Drag::Pin { .. }) {
+            let icon = if matches!(self.drag, Drag::Pan { .. } | Drag::Pin { .. } | Drag::Orbit { .. }) {
                 CursorIcon::Grabbing
+            } else if model_under.is_some() {
+                CursorIcon::Grab
+            } else if hover_link.is_some() && mods.command {
+                CursorIcon::PointingHand
             } else if on_pin && self.cropping.is_none() {
                 CursorIcon::Grab
             } else if space {
@@ -3216,6 +4287,7 @@ impl App {
             } else {
                 match self.tool {
                     Tool::Pen => CursorIcon::Crosshair,
+                    Tool::Text => CursorIcon::Text,
                     Tool::Link => match hover.map(|p| self.s2w(p)) {
                         Some(w) if self.hit_item(w).is_some() => CursorIcon::Crosshair,
                         Some(w) if self.hit_link(w).is_some() => CursorIcon::PointingHand,
@@ -3255,6 +4327,7 @@ impl App {
         }
 
         // Paint.
+        self.update_model_renders(&ctx);
         if self.grid {
             self.draw_grid(&painter, rect);
         }
@@ -3358,6 +4431,194 @@ impl App {
                 let w = (s.width * it.scale * self.zoom).max(0.75);
                 draw_polyline(painter, pts, w, s.color);
             }
+            Content::File(f) => {
+                self.draw_file(painter, it, f);
+                self.draw_card(painter, it);
+            }
+            Content::Text(t) => {
+                self.draw_text(painter, it, t);
+                self.draw_card(painter, it);
+            }
+            Content::Model(m) => {
+                if let Some(r) = self.model_renders.get(&it.id) {
+                    let local = Rect::from_center_size(Pos2::ZERO, it.size);
+                    self.paint_texture(painter, it, r.texture.id(), FULL_CROP, local, Color32::WHITE);
+                }
+                self.draw_model_hint(painter, it, m);
+                self.draw_card(painter, it);
+            }
+        }
+    }
+
+    /// Text: its background if it has one, the formatted text, and a faint box around plain
+    /// text while hovered.
+    fn draw_text(&self, painter: &egui::Painter, it: &Item, t: &TextData) {
+        // The editor draws it (background included) while it's being edited.
+        if self.textbox_edit.as_ref().is_some_and(|e| e.id == it.id) {
+            return;
+        }
+        if let Some(bg) = t.bg {
+            let h = it.size * 0.5;
+            let corners: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .iter()
+                .map(|&(x, y)| self.upright(it, vec2(x * h.x, y * h.y)))
+                .collect();
+            // A soft shadow lifts it off the board.
+            let shadow: Vec<Pos2> = corners.iter().map(|p| *p + vec2(2.0, 3.0)).collect();
+            painter.add(Shape::convex_polygon(shadow, Color32::from_black_alpha(60), Stroke::NONE));
+            painter.add(Shape::convex_polygon(corners, bg, Stroke::new(1.0_f32, bg.gamma_multiply(0.7))));
+        }
+        if t.bg.is_none() && !it.selected && self.hovered == Some(it.id) && self.tool == Tool::Select {
+            let h = it.size * 0.5;
+            let corners: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .iter()
+                .map(|&(x, y)| self.upright(it, vec2(x * h.x, y * h.y)))
+                .collect();
+            painter.add(Shape::closed_line(corners, Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5))));
+        }
+        let px = stepped_font(t.size * it.scale * self.zoom);
+        if px < 3.0 {
+            return;
+        }
+        let h = it.size * 0.5;
+        let pad = t.pad();
+        let start = self.upright(it, vec2(pad - h.x, pad - h.y));
+        if t.text.is_empty() && t.bg.is_some() {
+            let hint = text_job(&TextData::new("Double-click to write".into(), t.size, t.color.gamma_multiply(0.45)), px, false);
+            painter.add(TextShape::new(start, painter.layout_job(hint), t.color).with_angle(it.rotation));
+            return;
+        }
+        let galley = painter.layout_job(text_job(t, px, false));
+        painter.add(TextShape::new(start, galley, t.color).with_angle(it.rotation));
+        // Bold: the bold runs once more, a little to the right.
+        let bold = painter.layout_job(text_job(t, px, true));
+        let off = rotate(vec2((px * BOLD_OFFSET).max(0.6), 0.0), it.rotation);
+        painter.add(TextShape::new(start + off, bold, t.color).with_angle(it.rotation));
+    }
+
+    /// How to turn a model, on the selected or hovered model card.
+    fn draw_model_hint(&self, painter: &egui::Painter, it: &Item, m: &ModelData) {
+        let show = (it.selected || self.hovered == Some(it.id))
+            && self.tool == Tool::Select
+            && !self.export_mode
+            && !matches!(self.drag, Drag::Orbit { .. });
+        if !show {
+            return;
+        }
+        let h = it.size * 0.5;
+        let [x, y, z] = m.mesh.extent;
+        let text = format!(
+            "{} · {}×{}×{} · Alt+drag to turn, Alt+scroll to zoom",
+            m.file.name,
+            fmt_extent(x),
+            fmt_extent(y),
+            fmt_extent(z)
+        );
+        let ink = Color32::from_gray(200);
+        let Some(g) = self.board_text(painter, it, text, (it.size.x * 0.032).max(9.0), it.size.x - 16.0, 1, ink) else {
+            return;
+        };
+        let at = vec2(-h.x + 8.0, h.y - 8.0) - vec2(0.0, g.size().y / (it.scale * self.zoom));
+        let tl = self.upright(it, at);
+        let bg = Rect::from_min_size(tl, g.size()).expand(3.0);
+        if it.rotation == 0.0 {
+            painter.rect_filled(bg, 3.0, Color32::from_black_alpha(150));
+        }
+        painter.add(TextShape::new(tl, g, ink).with_angle(it.rotation));
+    }
+
+    /// A point of an item's box in local unscaled coordinates, rotated with the item but not
+    /// flipped: notes and file cards look the same flipped, and their text is never mirrored.
+    fn upright(&self, it: &Item, local: Vec2) -> Pos2 {
+        self.w2s(it.center + rotate(local * it.scale, it.rotation))
+    }
+
+    /// Text laid out for the board at the current zoom: `size` and `width` in board units.
+    /// `None` when it would be too small to read.
+    fn board_text(
+        &self,
+        painter: &egui::Painter,
+        it: &Item,
+        text: String,
+        size: f32,
+        width: f32,
+        max_rows: usize,
+        color: Color32,
+    ) -> Option<Arc<egui::Galley>> {
+        let px = stepped_font(size * it.scale * self.zoom);
+        if px < 4.0 || text.is_empty() {
+            return None;
+        }
+        let mut job = LayoutJob::single_section(text, TextFormat::simple(FontId::proportional(px), color));
+        job.wrap = TextWrapping {
+            max_width: (width * it.scale * self.zoom).max(1.0),
+            max_rows,
+            break_anywhere: max_rows == 1,
+            overflow_character: Some('…'),
+        };
+        Some(painter.layout_job(job))
+    }
+
+
+    fn draw_file(&self, painter: &egui::Painter, it: &Item, f: &FileAsset) {
+        let h = it.size * 0.5;
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<Pos2> {
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .iter()
+                .map(|&(x, y)| self.upright(it, vec2(x, y)))
+                .collect()
+        };
+        painter.add(Shape::convex_polygon(
+            quad(-h.x, -h.y, h.x, h.y),
+            FILE_CARD_COLOR,
+            Stroke::new(1.0_f32, Color32::from_gray(90)),
+        ));
+        // A page icon with a folded corner, coloured by file type, with the extension on it.
+        let pad = (h.y * 0.2).min(h.x * 0.2);
+        let ih = h.y * 2.0 - pad * 2.0;
+        let iw = (ih * 0.78).min(h.x);
+        let (x0, y0) = (-h.x + pad, -h.y + pad);
+        let fold = iw * 0.3;
+        let page: Vec<Pos2> = [
+            (x0, y0),
+            (x0 + iw - fold, y0),
+            (x0 + iw, y0 + fold),
+            (x0 + iw, y0 + ih),
+            (x0, y0 + ih),
+        ]
+        .iter()
+        .map(|&(x, y)| self.upright(it, vec2(x, y)))
+        .collect();
+        let ext = f.extension();
+        let icon = file_type_color(&ext);
+        painter.add(Shape::convex_polygon(page, icon, Stroke::NONE));
+        let flap: Vec<Pos2> = [(x0 + iw - fold, y0), (x0 + iw, y0 + fold), (x0 + iw - fold, y0 + fold)]
+            .iter()
+            .map(|&(x, y)| self.upright(it, vec2(x, y)))
+            .collect();
+        painter.add(Shape::convex_polygon(flap, icon.gamma_multiply(0.6), Stroke::NONE));
+        let place = |painter: &egui::Painter, g: Arc<egui::Galley>, at: Vec2, ink: Color32| {
+            painter.add(TextShape::new(self.upright(it, at), g, ink).with_angle(it.rotation));
+        };
+        if let Some(g) = self.board_text(painter, it, ext, ih * 0.24, iw * 0.9, 1, Color32::WHITE) {
+            let gw = g.size().x / (it.scale * self.zoom);
+            place(painter, g, vec2(x0 + (iw - gw) * 0.5, y0 + ih * 0.55), Color32::WHITE);
+        }
+        // Name and size beside the icon.
+        let tx = x0 + iw + pad;
+        let tw = h.x - pad - tx;
+        if tw <= 0.0 {
+            return;
+        }
+        let name_size = (ih * 0.3).min(22.0);
+        let name_ink = Color32::from_gray(235);
+        if let Some(g) = self.board_text(painter, it, f.name.clone(), name_size, tw, 1, name_ink) {
+            place(painter, g, vec2(tx, y0 + ih * 0.08), name_ink);
+        }
+        let info_ink = Color32::from_gray(150);
+        let info = format!("{} · double-click to open", format_bytes(f.bytes.len()));
+        if let Some(g) = self.board_text(painter, it, info, name_size * 0.72, tw, 1, info_ink) {
+            place(painter, g, vec2(tx, y0 + ih * 0.58), info_ink);
         }
     }
 
@@ -3375,14 +4636,11 @@ impl App {
         };
         let corners: Vec<Pos2> = bar.corners().iter().map(|p| self.w2s(*p)).collect();
         painter.add(Shape::convex_polygon(corners, tag, outline));
-        // Font sizes are stepped so zooming doesn't fill the font atlas with every size.
-        let size = bar.height * 0.6 * self.zoom;
-        let size = (2f32.powf((size.log2() * 6.0).round() / 6.0)).min(96.0);
+        let size = stepped_font(bar.height * 0.6 * self.zoom);
         if size < 5.0 {
             return;
         }
-        let lum = tag.r() as u32 * 3 + tag.g() as u32 * 6 + tag.b() as u32;
-        let ink = if lum > 1500 { Color32::BLACK } else { Color32::WHITE };
+        let ink = ink_on(tag);
         let pad = bar.height * 0.3;
         let mut job = LayoutJob::single_section(
             it.title.clone(),
@@ -3422,7 +4680,7 @@ impl App {
 
     fn draw_links(&self, painter: &egui::Painter) {
         let moving = match self.drag {
-            Drag::Pin { link, to_end, at } => Some((link, to_end, at)),
+            Drag::Pin { link, to_end, at, .. } => Some((link, to_end, at)),
             _ => None,
         };
         for (i, a, b) in self.link_lines() {
@@ -3455,7 +4713,20 @@ impl App {
         local: Rect,
         tint: Color32,
     ) {
-        let mut mesh = Mesh::with_texture(asset.texture.id());
+        self.paint_texture(painter, it, asset.texture.id(), uv, local, tint);
+    }
+
+    /// Paint `uv` of a texture onto the `local` rect of an item (see `paint_image`).
+    fn paint_texture(
+        &self,
+        painter: &egui::Painter,
+        it: &Item,
+        texture: egui::TextureId,
+        uv: Rect,
+        local: Rect,
+        tint: Color32,
+    ) {
+        let mut mesh = Mesh::with_texture(texture);
         for (l, uv) in [
             (local.left_top(), uv.left_top()),
             (local.right_top(), uv.right_top()),
@@ -3499,6 +4770,10 @@ impl App {
     fn draw_selection(&self, painter: &egui::Painter) {
         if self.cropping.is_some() {
             self.draw_crop_frame(painter);
+            return;
+        }
+        // Text being edited shows the editor's own outline and width handle instead.
+        if self.textbox_edit.is_some() {
             return;
         }
         let outline = Stroke::new(1.0, ACCENT);
@@ -3668,9 +4943,80 @@ impl App {
             self.paste(ctx, None);
             ui.close();
         }
-        if ui.button("Import images / PDF…\tCtrl+I").clicked() {
+        if ui.button("Import images / PDF / STL…\tCtrl+I").clicked() {
             ui.close();
             self.import_dialog(ctx);
+        }
+        if ui.button("Attach files…\tU").clicked() {
+            ui.close();
+            self.attach_dialog(ctx);
+        }
+        if ui.button("Add text\tShift+T").clicked() {
+            ui.close();
+            let at = self.cursor_world(ctx);
+            self.add_text(at);
+        }
+        if ui.button("Add text with background\tM").clicked() {
+            ui.close();
+            let at = self.cursor_world(ctx);
+            self.add_text_on_background(at);
+        }
+        if let Some(f) = self.single_selected_file() {
+            ui.separator();
+            let open_label = if self.selected().any(Item::is_model) { "Open STL file\tEnter" } else { "Open attachment\tEnter" };
+            if ui
+                .button(open_label)
+                .on_hover_text(format!("{} · {}", f.name, format_bytes(f.bytes.len())))
+                .clicked()
+            {
+                ui.close();
+                self.open_attachment(ctx, &f);
+            }
+            if ui.button("Save attachment as…").clicked() {
+                ui.close();
+                self.save_attachment(ctx, &f);
+            }
+        }
+        match self.single_selected_picture() {
+            Some(Ok(p)) => {
+                ui.separator();
+                if ui
+                    .button("Save picture as…")
+                    .on_hover_text(format!("The original file · {}", format_bytes(p.bytes.len())))
+                    .clicked()
+                {
+                    ui.close();
+                    self.save_attachment(ctx, &p);
+                }
+            }
+            Some(Err(())) => {
+                ui.separator();
+                ui.add_enabled(false, egui::Button::new("Save picture as… (loading)"));
+            }
+            None => {}
+        }
+        if self.selected().any(Item::is_model) {
+            ui.menu_button("3D view", |ui| self.model_view_menu(ui));
+        }
+        if self.selected().any(Item::is_text) {
+            ui.menu_button("Background", |ui| {
+                let current = self.selected().find_map(|it| match &it.content {
+                    Content::Text(t) => Some(t.bg),
+                    _ => None,
+                });
+                if ui.radio(current == Some(None), "None").clicked() {
+                    self.set_text_bg(None);
+                    ui.close();
+                }
+                ui.horizontal(|ui| {
+                    for c in NOTE_COLORS {
+                        if swatch(ui, c, current == Some(Some(c))).clicked() {
+                            self.set_text_bg(Some(c));
+                            ui.close();
+                        }
+                    }
+                });
+            });
         }
         ui.separator();
         ui.add_enabled_ui(has_sel, |ui| {
@@ -3703,7 +5049,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    self.single_selected_image().is_some(),
+                    self.single_selected_card().is_some(),
                     egui::Button::new("Title…\tT"),
                 )
                 .clicked()
@@ -3819,7 +5165,7 @@ impl App {
             for (name, c) in BACKGROUNDS {
                 if ui.radio(self.background == c, name).clicked() {
                     self.background = c;
-                    self.dirty = true;
+                    self.touch();
                     ui.close();
                 }
             }
@@ -3853,6 +5199,11 @@ impl App {
                 ui.close();
                 self.save_board(ctx, true);
             }
+            #[cfg(target_arch = "wasm32")]
+            if self.can_rename() && ui.button("Rename…").clicked() {
+                ui.close();
+                self.start_rename();
+            }
             if ui.button("Export PDF…\tCtrl+E").clicked() {
                 ui.close();
                 if !self.export_mode {
@@ -3880,6 +5231,7 @@ impl App {
                             (Tool::Pen, "Pen", "Freehand sketching  (B)"),
                             (Tool::Eraser, "Eraser", "Erase strokes and links  (E)"),
                             (Tool::Link, "Link", "Connect items: drag from one to another  (L)"),
+                            (Tool::Text, "Text", "Click anywhere and type; Ctrl+B bold, Ctrl+I italic  (Shift+T)"),
                         ] {
                             if ui
                                 .selectable_label(
@@ -4304,6 +5656,14 @@ impl App {
         if let Some(b) = self.web.busy() {
             parts.push(b.into());
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(p) = self.pictures_label() {
+            parts.push(p);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(live) = self.sync_label() {
+            parts.push(live);
+        }
         if let Some((s, until)) = &self.status {
             parts.push(s.clone());
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
@@ -4368,6 +5728,193 @@ impl App {
         }
     }
 
+    /// Text field over the note being written. Clicking elsewhere or Ctrl+Enter applies,
+    /// Esc cancels.
+
+    /// Free text is typed right where it shows on the board, in its own size and colour, with
+    /// a thin outline; a bar above it has bold, italic, size and colour. Clicking elsewhere or
+    /// Ctrl+Enter applies, Esc cancels. (A rotated text box is edited upright.)
+    fn textbox_editor(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.textbox_edit.as_ref().map(|e| e.id) else {
+            return;
+        };
+        let Some(it) = self.item_by_id(id) else {
+            self.textbox_edit = None;
+            return;
+        };
+        let k = it.scale * self.zoom;
+        let (text_pad, bg) = match &it.content {
+            Content::Text(t) => (t.pad(), t.bg),
+            _ => (crate::item::TEXT_PAD, None),
+        };
+        // The text's top-left corner on screen, upright.
+        let start = self.w2s(it.center) - (it.size * 0.5 - Vec2::splat(text_pad)) * k;
+        let pad = text_pad * k;
+        let field_id = Id::new("textbox-field");
+        let edit = self.textbox_edit.as_mut().unwrap();
+        let px = stepped_font(edit.size * k).clamp(4.0, 400.0);
+        // Wrapped text wraps while typing too (its width scales with the font size).
+        let to_px = px / edit.size.max(0.01);
+        let wrap_px = edit.wrap.map(|w| w * to_px);
+        let mut handle_rect = Rect::NOTHING;
+        let color = edit.color;
+        let opening = edit.focus;
+        // Ctrl+B / Ctrl+I wrap the selection in markup.
+        if ctx.memory(|m| m.has_focus(field_id)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+                toggle_marker(ctx, field_id, &mut edit.text, "**");
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::I)) {
+                toggle_marker(ctx, field_id, &mut edit.text, "*");
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+                Self::insert_link(ctx, field_id, &mut edit.text);
+            }
+        }
+        let mut done = None;
+        let field = egui::Area::new(Id::new("textbox-edit"))
+            .fixed_pos(start)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                // The background goes under the text; its size is known once the text is laid out.
+                let bg_slot = ui.painter().add(Shape::Noop);
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                    let mut job = editor_job(buf.as_str(), px, color, false);
+                    if let Some(w) = wrap_px {
+                        job.wrap.max_width = w;
+                    }
+                    ui.ctx().fonts_mut(|f| f.layout_job(job))
+                };
+                let out = egui::TextEdit::multiline(&mut edit.text)
+                    .id(field_id)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .desired_rows(1)
+                    .desired_width(wrap_px.unwrap_or(px))
+                    .clip_text(false)
+                    .hint_text(egui::RichText::new("Type here…").size(px).color(color.gamma_multiply(0.4)))
+                    .layouter(&mut layouter)
+                    .show(ui);
+                // The bold runs once more, as on the board.
+                let mut bold_job = editor_job(&edit.text, px, color, true);
+                if let Some(w) = wrap_px {
+                    bold_job.wrap.max_width = w;
+                }
+                let bold = ui.painter().layout_job(bold_job);
+                ui.painter().galley(out.galley_pos + vec2((px * BOLD_OFFSET).max(0.6), 0.0), bold, color);
+                let mut inner = out.galley.size().max(vec2(px * 3.0, px));
+                if let Some(w) = wrap_px {
+                    inner.x = w;
+                }
+                let outline = Rect::from_min_size(out.galley_pos, inner).expand(pad.max(2.0));
+                if let Some(bg) = bg {
+                    ui.painter().set(bg_slot, Shape::rect_filled(outline, 0.0, bg));
+                }
+                ui.painter().rect_stroke(outline, 2.0, Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)), StrokeKind::Outside);
+                // The right edge's handle sets the width the text wraps at; the text size stays.
+                handle_rect = Rect::from_center_size(
+                    pos2(outline.right(), outline.center().y),
+                    vec2(10.0, (outline.height() * 0.5).clamp(14.0, 40.0)),
+                );
+                let handle = ui
+                    .interact(handle_rect, Id::new("textbox-wrap-handle"), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text("Drag to change where the text wraps");
+                let active = handle.hovered() || handle.dragged();
+                ui.painter().rect_filled(
+                    Rect::from_center_size(handle_rect.center(), vec2(5.0, handle_rect.height())),
+                    2.5,
+                    if active { ACCENT } else { ACCENT.gamma_multiply(0.7) },
+                );
+                if handle.dragged() {
+                    let w = (inner.x + handle.drag_delta().x).max(px * 2.0);
+                    edit.wrap = Some(w / to_px);
+                }
+                if handle.drag_stopped() {
+                    edit.focus = true;
+                }
+                let r = out.response;
+                if std::mem::take(&mut edit.focus) {
+                    r.request_focus();
+                } else if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command) {
+                    done = Some(true);
+                } else if r.lost_focus() {
+                    done = Some(!ui.input(|i| i.key_pressed(Key::Escape)));
+                }
+            });
+        let bar = egui::Area::new(Id::new("textbox-bar"))
+            .fixed_pos(start - vec2(pad.max(2.0), pad.max(2.0) + 6.0))
+            .pivot(Align2::LEFT_BOTTOM)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(4.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("B").strong()).small())
+                            .on_hover_text("Bold (Ctrl+B)")
+                            .clicked()
+                        {
+                            toggle_marker(ui.ctx(), field_id, &mut edit.text, "**");
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("I").italics()).small())
+                            .on_hover_text("Italic (Ctrl+I)")
+                            .clicked()
+                        {
+                            toggle_marker(ui.ctx(), field_id, &mut edit.text, "*");
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("Link").underline()).small())
+                            .on_hover_text("Make the selection a link (Ctrl+K), then type its address")
+                            .clicked()
+                        {
+                            Self::insert_link(ui.ctx(), field_id, &mut edit.text);
+                        }
+                        ui.separator();
+                        let at = TEXT_SIZES.iter().position(|&s| s >= edit.size).unwrap_or(TEXT_SIZES.len() - 1);
+                        if ui.small_button("A−").on_hover_text("Smaller text").clicked() {
+                            edit.size = TEXT_SIZES[at.saturating_sub(1)];
+                        }
+                        ui.label(format!("{:.0}", edit.size));
+                        if ui.small_button("A+").on_hover_text("Bigger text").clicked() {
+                            edit.size = TEXT_SIZES[(at + 1).min(TEXT_SIZES.len() - 1)];
+                        }
+                        ui.separator();
+                        for c in INK_COLORS {
+                            if swatch(ui, c, c == edit.color).on_hover_text("Text colour").clicked() {
+                                edit.color = c;
+                            }
+                        }
+                        ui.separator();
+                        ui.weak("?").on_hover_text(
+                            "**bold**, *italic*, [text](https://address) for a link,\n\
+                             # / ## / ### at the start of a line for a heading\n\
+                             Ctrl+Enter or click outside to apply · Esc cancels",
+                        );
+                    });
+                });
+            });
+        if opening && !on_editor_click(ctx) {
+            self.set_status(ctx, "Ctrl+B bold · Ctrl+I italic · Ctrl+Enter or click outside to apply · Esc cancels");
+        }
+        // A click on the bar (or in the text) takes the focus from the field: give it back
+        // instead of applying.
+        let on_editor = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
+            bar.response.rect.contains(p)
+                || field.response.rect.expand(pad.max(2.0)).contains(p)
+                || handle_rect.expand(4.0).contains(p)
+        });
+        if done == Some(true) && on_editor && ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released()) {
+            done = None;
+            if let Some(e) = self.textbox_edit.as_mut() {
+                e.focus = true;
+            }
+        }
+        match done {
+            Some(true) => {
+                self.commit_textbox(ctx);
+                ctx.memory_mut(|m| m.surrender_focus(field_id));
+            }
+            Some(false) => self.cancel_textbox(),
+            None => {}
+        }
+    }
+
     fn help_window(&mut self, ctx: &egui::Context) {
         const ROWS: &[(&str, &str)] = &[
             ("Pan", "Middle / right drag, or Space + drag"),
@@ -4400,10 +5947,18 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             ("Always on top", "Ctrl+Shift+T"),
             ("Grid", "G show · N / Shift+N spacing · hold Shift while dragging to snap"),
-            ("Title an image", "T or F2, or double-click its title bar"),
+            ("Title an image, text or file", "T or F2, or double-click its title bar"),
+            ("Free text", "Shift+T (or the Text tool), click anywhere and type · Ctrl+B bold, Ctrl+I italic, Ctrl+K link, A−/A+ size, # / ## / ### heading lines · double-click or Enter edits"),
+            ("Open a link", "Ctrl+click it (web and mail links only)"),
+            ("Text with background", "M (or right-click → Add text with background) · right-click → Background colours any text or takes it away · pasted text wraps"),
+            ("Apply / cancel text", "Ctrl+Enter or click outside / Esc"),
+            ("Attach files", "U (or right-click → Attach files…) · any file that isn't a picture, PDF or board is attached when dropped"),
+            ("Open an attachment", "Double-click it, or Enter · right-click → Save attachment as…"),
+            ("3D models (STL)", "Drop or import .stl files · Alt+drag turns the model, Alt+scroll zooms · right-click → 3D view: standard views, wireframe, lighting, colour"),
             ("Label colour", "Click the colour square on a title bar (or right-click → Label colour)"),
             ("Link items", "L, then drag from a spot on one item to a spot on another"),
             ("Move a pin", "Drag a link's pin to another spot, or onto another item · Del removes a selected link"),
+            ("Follow a link", "Click a pin (either end) to jump to the item at the other end"),
             ("Snap while moving", "Shift: a stroke's points (or an image's corner) land on the grid"),
             ("Toolbar", "Tab"),
         ];
@@ -4493,6 +6048,7 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_msg(ctx, msg);
         }
+        self.fly(ctx);
         if self.cropping.is_some() && self.crop_target().is_none() {
             // The image went away (deleted, undone) while it was being cropped.
             self.cropping = None;
@@ -4526,6 +6082,7 @@ impl eframe::App for App {
         }
         self.hud(ctx);
         self.title_editor(ctx);
+        self.textbox_editor(ctx);
         self.tag_picker(ctx);
         if self.show_help {
             self.help_window(ctx);
@@ -4706,6 +6263,213 @@ fn safe_file_name(name: &str) -> String {
     } else {
         s
     }
+}
+
+/// Whether the pointer was pressed or released this frame.
+fn on_editor_click(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released())
+}
+
+/// Free text without its markup.
+fn plain_text(src: &str) -> String {
+    rich::lines(src)
+        .iter()
+        .map(|l| l.iter().map(|r| r.text.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn text_format(px: f32, style: rich::Style, color: Color32) -> TextFormat {
+    let mut f = TextFormat::simple(FontId::proportional(px * style.scale), color);
+    f.italics = style.italic;
+    f
+}
+
+/// The look of link text: the link colour, underlined (`color` transparent for the bold pass).
+fn link_format(px: f32, style: rich::Style, color: Color32) -> TextFormat {
+    let mut f = text_format(px, style, color);
+    f.underline = Stroke::new((px * style.scale * 0.06).max(1.0), color);
+    f
+}
+
+/// Free text laid out as on the board, without wrapping. With `bold_only`, everything but the
+/// bold runs is invisible, for the second pass that makes them bold.
+pub(crate) fn rich_job(src: &str, px: f32, color: Color32, bold_only: bool) -> LayoutJob {
+    rich_job_links(src, px, color, bold_only).0
+}
+
+/// Like `rich_job`, plus each link's character range in the laid-out text and its address.
+fn rich_job_links(src: &str, px: f32, color: Color32, bold_only: bool) -> (LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
+    let mut job = LayoutJob::default();
+    let mut links = Vec::new();
+    let mut chars = 0;
+    let lines = rich::lines(src);
+    let n = lines.len();
+    for (i, (line, raw)) in lines.into_iter().zip(src.split('\n')).enumerate() {
+        let line_style = rich::Style { scale: rich::line_scale(raw), ..Default::default() };
+        for run in line {
+            let len = run.text.chars().count();
+            let visible = !bold_only || run.style.bold;
+            let format = match &run.url {
+                Some(url) => {
+                    links.push((chars..chars + len, url.clone()));
+                    link_format(px, run.style, if visible { LINK_COLOR } else { Color32::TRANSPARENT })
+                }
+                None => text_format(px, run.style, if visible { color } else { Color32::TRANSPARENT }),
+            };
+            job.append(&run.text, 0.0, format);
+            chars += len;
+        }
+        if i + 1 < n {
+            job.append("\n", 0.0, text_format(px, line_style, Color32::TRANSPARENT));
+            chars += 1;
+        }
+    }
+    job.wrap.max_width = f32::INFINITY;
+    (job, links)
+}
+
+/// Free text with its markup, for the editor: the markers are shown dimmed.
+fn editor_job(src: &str, px: f32, color: Color32, bold_only: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let dim = color.gamma_multiply(0.35);
+    for t in rich::tokens(src) {
+        match t {
+            rich::Token::Text { range, style, url, .. } => {
+                let visible = !bold_only || style.bold;
+                let format = match url {
+                    Some(_) => link_format(px, style, if visible { LINK_COLOR } else { Color32::TRANSPARENT }),
+                    None => text_format(px, style, if visible { color } else { Color32::TRANSPARENT }),
+                };
+                job.append(&src[range], 0.0, format);
+            }
+            rich::Token::Marker { range, style } => {
+                let c = if bold_only { Color32::TRANSPARENT } else { dim };
+                job.append(&src[range], 0.0, text_format(px, rich::Style { bold: false, ..style }, c));
+            }
+            rich::Token::Newline { range } => {
+                job.append(&src[range], 0.0, text_format(px, rich::Style::default(), Color32::TRANSPARENT));
+            }
+        }
+    }
+    // An empty last line (or empty text) gets the box's line height, so the cursor is full
+    // size before anything is typed.
+    job.append("", 0.0, text_format(px, rich::Style::default(), Color32::TRANSPARENT));
+    job.wrap.max_width = f32::INFINITY;
+    job
+}
+
+/// Wrap the selection of text field `id` in `marker` (or unwrap it).
+fn toggle_marker(ctx: &egui::Context, id: Id, text: &mut String, marker: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let chars = text.chars().count();
+    let (a, b) = match state.cursor.char_range() {
+        Some(r) => {
+            let (x, y) = (r.primary.index.min(chars), r.secondary.index.min(chars));
+            (x.min(y), x.max(y))
+        }
+        None => (chars, chars),
+    };
+    let byte = |c: usize| text.char_indices().nth(c).map(|(i, _)| i).unwrap_or(text.len());
+    let (new, sel) = rich::toggle(text, byte(a)..byte(b), marker);
+    let char_at = |i: usize| new[..i].chars().count();
+    let range = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(char_at(sel.start)),
+        egui::text::CCursor::new(char_at(sel.end)),
+    );
+    *text = new;
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
+}
+
+/// Size a text box to its text, keeping its top-left corner in place.
+fn fit_text_box(ctx: &egui::Context, it: &mut Item) {
+    let Content::Text(t) = &it.content else {
+        return;
+    };
+    let g = ctx.fonts_mut(|f| f.layout_job(text_job(t, t.size, false)));
+    let mut inner = g.size().max(vec2(t.size * 0.5, t.size));
+    if let Some(w) = t.wrap {
+        // Wrapped text keeps its width, like a sheet of paper.
+        inner.x = w;
+    }
+    let size = inner + Vec2::splat(t.pad() * 2.0);
+    let d = (size - it.size) * 0.5;
+    it.center += rotate(d * it.scale, it.rotation);
+    it.size = size;
+}
+
+/// The picture key of a model item's current view.
+fn model_key(it: &Item) -> Option<ModelKey> {
+    match &it.content {
+        Content::Model(m) => Some((Arc::as_ptr(&m.mesh) as usize, m.view.key())),
+        _ => None,
+    }
+}
+
+fn model_texture_options() -> TextureOptions {
+    TextureOptions::LINEAR
+}
+
+/// A model dimension in file units, briefly.
+fn fmt_extent(v: f32) -> String {
+    if v >= 100.0 {
+        format!("{v:.0}")
+    } else if v >= 10.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// Font sizes are stepped so zooming doesn't fill the font atlas with every size.
+fn stepped_font(px: f32) -> f32 {
+    (2f32.powf((px.max(0.01).log2() * 6.0).round() / 6.0)).min(96.0)
+}
+
+
+/// Icon colour of a file card, by extension.
+pub(crate) fn file_type_color(ext: &str) -> Color32 {
+    let family: &[(&[&str], Color32)] = &[
+        (&["DOC", "DOCX", "ODT", "RTF", "TXT", "MD", "PAGES"], Color32::from_rgb(60, 110, 210)),
+        (&["XLS", "XLSX", "ODS", "CSV", "TSV", "NUMBERS"], Color32::from_rgb(40, 150, 80)),
+        (&["PPT", "PPTX", "ODP", "KEY"], Color32::from_rgb(220, 100, 50)),
+        (&["PDF"], Color32::from_rgb(200, 50, 50)),
+        (&["ZIP", "7Z", "RAR", "TAR", "GZ", "XZ", "BZ2"], Color32::from_rgb(150, 120, 60)),
+        (&["MP3", "WAV", "FLAC", "OGG", "M4A", "AAC"], Color32::from_rgb(170, 70, 190)),
+        (&["MP4", "MOV", "MKV", "AVI", "WEBM"], Color32::from_rgb(200, 60, 130)),
+    ];
+    family
+        .iter()
+        .find(|(exts, _)| exts.contains(&ext))
+        .map(|(_, c)| *c)
+        .unwrap_or(Color32::from_rgb(100, 110, 125))
+}
+
+/// Open `path` with the program the system associates with it.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_with_system(path: &Path) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        // Not `cmd /C start`: cmd would interpret characters like `&` in the file name.
+        let mut c = Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn snap(p: Pos2, grid: f32) -> Pos2 {
@@ -4913,7 +6677,7 @@ mod tests {
         assert!(app.items[3].group == a && app.items[4].group.is_none());
         assert!(near(app.groups[0].rect, r));
         let texture = ctx.load_texture("t", egui::ColorImage::filled([2, 2], Color32::WHITE), Default::default());
-        let asset = Arc::new(ImageAsset { bytes: Arc::new(vec![]), texture, size: vec2(900.0, 700.0) });
+        let asset = Arc::new(ImageAsset { bytes: Arc::new(vec![]), texture, size: vec2(900.0, 700.0), hash: 0, len: 0, pending: false, name: String::new() });
         // Even an image much bigger than the group.
         app.place_batch(vec![asset.clone()], pos2(100.0, 50.0), Layout::Row);
         assert_eq!(app.items[5].group, a);
@@ -5041,10 +6805,435 @@ mod tests {
         let r = app.groups[0].rect;
         let bytes = scene::to_bytes(&app.build_scene()).unwrap();
         let (scene, _) = scene::from_bytes(&bytes).unwrap();
-        app.apply_scene(&ctx, Location::File("a.rifref".into()), scene, Vec::new());
+        app.apply_scene(&ctx, Location::File("a.rifref".into()), scene, Vec::new(), Vec::new());
         assert_eq!(app.groups.len(), 1);
         assert!(near(app.groups[0].rect, r) && app.groups[0].pad == GROUP_PAD_PX);
         let id = Some(app.groups[0].id);
         assert!(app.items[0].group == id && app.items[1].group == id && app.items[2].group.is_none());
     }
+    #[test]
+    fn ids_survive_saving_so_copies_can_be_merged() {
+        let (mut app, ctx, _) = grouped();
+        app.add_text_with(None, pos2(0.0, 0.0), "Lead".into(), Some(NOTE_COLORS[0]), Some(NOTE_WRAP));
+        let (a, b) = (app.items[0].id, app.items[3].id);
+        app.add_link(a, pos2(0.0, 0.0), b, pos2(1.0, 1.0));
+        let ids = |app: &App| {
+            (
+                app.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+                app.groups.iter().map(|g| g.id).collect::<Vec<_>>(),
+                app.links.iter().map(|l| l.id).collect::<Vec<_>>(),
+            )
+        };
+        let before = ids(&app);
+        reload(&mut app, &ctx);
+        assert_eq!(ids(&app), before);
+        // Something changed in one copy and saved is recognised as the same item.
+        let mut other = app.snapshot();
+        other.items[3].center += vec2(50.0, 0.0);
+        assert!(!other.items[3].same_saved(&app.items[3]));
+        assert!(other.items[3].same_part(&app.items[3], crate::item::Part::Content));
+    }
+
+    #[test]
+    fn boards_saved_without_ids_get_the_same_ones_everywhere() {
+        let (mut app, ctx, _) = grouped();
+        let mut scene = app.build_scene();
+        for it in &mut scene.items {
+            it.id = None;
+        }
+        for g in &mut scene.groups {
+            g.id = None;
+        }
+        let bytes = scene::to_bytes(&scene).unwrap();
+        let (s1, _) = scene::from_bytes(&bytes).unwrap();
+        app.apply_scene(&ctx, Location::File("a.rifref".into()), s1, Vec::new(), Vec::new());
+        let first: Vec<u64> = app.items.iter().map(|i| i.id).collect();
+        let (s2, _) = scene::from_bytes(&bytes).unwrap();
+        app.apply_scene(&ctx, Location::File("a.rifref".into()), s2, Vec::new(), Vec::new());
+        assert_eq!(app.items.iter().map(|i| i.id).collect::<Vec<_>>(), first);
+    }
+
+    /// Save the board and open it again, as a file round trip would.
+    fn reload(app: &mut App, ctx: &egui::Context) {
+        let bytes = scene::to_bytes(&app.build_scene()).unwrap();
+        let (scene, blobs) = scene::from_bytes(&bytes).unwrap();
+        let files = blobs.files.into_iter().map(Arc::new).collect();
+        app.apply_scene(ctx, Location::File("a.rifref".into()), scene, Vec::new(), files);
+    }
+
+    #[test]
+    fn notes_and_attachments_are_saved_with_the_board() {
+        let (mut app, ctx) = board(&[]);
+        app.add_text_with(None, pos2(0.0, 0.0), "Alibi checks out\nsee receipt".into(), Some(NOTE_COLORS[0]), Some(NOTE_WRAP));
+        app.set_text_bg(Some(NOTE_COLORS[2]));
+        app.place_files(
+            vec![
+                NamedFile { name: "receipt.docx".into(), bytes: vec![1, 2, 3] },
+                NamedFile { name: "data.bin".into(), bytes: vec![0; 5000] },
+            ],
+            pos2(500.0, 0.0),
+        );
+        assert_eq!(app.items.len(), 3);
+        assert!(app.items[1].selected && app.items[2].selected && !app.items[0].selected);
+        app.items[1].title = "Evidence".into();
+        // A copy shares its attachment's bytes, so they are saved once.
+        app.deselect_all();
+        app.items[1].selected = true;
+        app.duplicate();
+        let saved = app.build_scene();
+        assert_eq!(saved.files.len(), 2);
+        let (n0, n1) = (app.items[0].id, app.items[1].id);
+        app.add_link(n0, Pos2::ZERO, n1, Pos2::ZERO);
+
+        reload(&mut app, &ctx);
+        assert_eq!(app.items.len(), 4);
+        let Content::Text(n) = &app.items[0].content else { panic!("expected text") };
+        assert_eq!(n.text, "Alibi checks out\nsee receipt");
+        assert_eq!((n.bg, n.wrap), (Some(NOTE_COLORS[2]), Some(NOTE_WRAP)));
+        let file = |i: usize| match &app.items[i].content {
+            Content::File(f) => f.clone(),
+            _ => panic!("expected a file"),
+        };
+        assert_eq!((file(1).name.as_str(), file(1).bytes.as_slice()), ("receipt.docx", &[1u8, 2, 3][..]));
+        assert_eq!(app.items[1].title, "Evidence");
+        assert_eq!(file(2).bytes.len(), 5000);
+        assert!(Arc::ptr_eq(&file(1).bytes, &file(3).bytes));
+        assert_eq!(app.links.len(), 1);
+    }
+
+    #[test]
+    fn text_on_a_background_that_stays_empty_goes_away_again() {
+        let (mut app, ctx) = board(&[pos2(0.0, 0.0)]);
+        // Fonts (for fitting text) exist from the first frame on.
+        let _ = ctx.run(Default::default(), |_| {});
+        let undo_depth = app.undo.len();
+        app.add_text_on_background(pos2(300.0, 0.0));
+        assert!(app.textbox_edit.as_ref().is_some_and(|e| e.fresh));
+        app.commit_textbox(&ctx);
+        assert_eq!((app.items.len(), app.undo.len()), (1, undo_depth));
+
+        // Written into, it stays, in one undo step; editing it again is another.
+        app.add_text_on_background(pos2(300.0, 0.0));
+        app.textbox_edit.as_mut().unwrap().text = "Suspect".into();
+        app.commit_textbox(&ctx);
+        assert_eq!((app.items.len(), app.undo.len()), (2, undo_depth + 1));
+        app.start_text_edit(1);
+        app.textbox_edit.as_mut().unwrap().text = "Main suspect".into();
+        app.cancel_textbox();
+        assert!(matches!(&app.items[1].content, Content::Text(t) if t.text == "Suspect" && t.bg.is_some()));
+        app.undo();
+        assert_eq!(app.items.len(), 1);
+    }
+
+    #[test]
+    fn wrapped_text_keeps_its_width_and_grows_down() {
+        let (mut app, ctx) = board(&[]);
+        let _ = ctx.run(Default::default(), |_| {});
+        app.zoom = 1.0;
+        app.add_text_on_background(pos2(0.0, 0.0));
+        let top = app.items[0].center.y - app.items[0].size.y * 0.5;
+        app.textbox_edit.as_mut().unwrap().text = "a long line of words that will need to wrap ".repeat(8);
+        app.commit_textbox(&ctx);
+        let it = &app.items[0];
+        assert!((it.size.x - (NOTE_WRAP + TEXT_BG_PAD * 2.0)).abs() < 1e-3, "{}", it.size.x);
+        assert!(it.size.y > NOTE_FONT * 6.0, "{}", it.size.y);
+        assert!((it.center.y - it.size.y * 0.5 - top).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dragging_the_editor_edge_rewraps_without_changing_the_text_size() {
+        let (mut app, ctx) = board(&[]);
+        let _ = ctx.run(Default::default(), |_| {});
+        app.zoom = 1.0;
+        app.add_text_with(None, pos2(0.0, 0.0), String::new(), None, None);
+        app.textbox_edit.as_mut().unwrap().text = "words ".repeat(20);
+        app.commit_textbox(&ctx);
+        let one_line = app.items[0].size;
+        let undo_depth = app.undo.len();
+        app.start_text_edit(0);
+        app.textbox_edit.as_mut().unwrap().wrap = Some(150.0);
+        app.commit_textbox(&ctx);
+        let it = &app.items[0];
+        let Content::Text(t) = &it.content else { panic!() };
+        assert_eq!((t.size, t.wrap), (DEFAULT_TEXT_SIZE, Some(150.0)));
+        assert!((it.size.x - (150.0 + crate::item::TEXT_PAD * 2.0)).abs() < 1e-3);
+        assert!(it.size.y > one_line.y * 2.0, "{:?} vs {:?}", it.size, one_line);
+        assert_eq!(app.undo.len(), undo_depth + 1);
+        app.undo();
+        assert_eq!(app.items[0].size, one_line);
+    }
+
+    #[test]
+    fn notes_from_older_boards_open_as_text_on_their_colour() {
+        let (mut app, ctx) = board(&[]);
+        let mut v = serde_json::to_value(app.build_scene()).unwrap();
+        v["items"] = serde_json::json!([{"center": [0, 0], "scale": 1, "rotation": 0,
+            "kind": {"type": "note", "text": "Old note", "color": [250, 228, 130, 255], "size": [260, 180]}}]);
+        let scene: scene::SceneFile = serde_json::from_value(v).unwrap();
+        app.apply_scene(&ctx, Location::File("a.rifref".into()), scene, Vec::new(), Vec::new());
+        let it = &app.items[0];
+        let Content::Text(t) = &it.content else { panic!("expected text") };
+        assert_eq!(t.text, "Old note");
+        assert_eq!(t.bg, Some(Color32::from_rgb(250, 228, 130)));
+        assert_eq!(it.size, NOTE_SIZE);
+        assert_eq!(t.wrap, Some(NOTE_SIZE.x - TEXT_BG_PAD * 2.0));
+        assert!(readable(t.color, t.bg.unwrap()));
+        // Saved again, it is text with a background.
+        let json = serde_json::to_string(&app.build_scene()).unwrap();
+        assert!(json.contains("\"type\":\"text\"") && json.contains("\"bg\""), "{json}");
+    }
+
+    #[test]
+    fn a_background_keeps_text_readable() {
+        let (mut app, _ctx) = board(&[]);
+        app.add_text_with(None, pos2(0.0, 0.0), "Hi".into(), None, None);
+        if let Content::Text(t) = &mut app.items[0].content {
+            t.color = Color32::from_rgb(250, 240, 200);
+        }
+        let size = app.items[0].size;
+        app.set_text_bg(Some(NOTE_COLORS[0]));
+        let Content::Text(t) = &app.items[0].content else { panic!() };
+        assert!(readable(t.color, NOTE_COLORS[0]));
+        assert_eq!(app.items[0].size, size + Vec2::splat((TEXT_BG_PAD - crate::item::TEXT_PAD) * 2.0));
+        app.set_text_bg(None);
+        assert_eq!(app.items[0].size, size);
+    }
+
+    /// A tetrahedron as an ASCII STL file.
+    fn tetra_stl() -> Vec<u8> {
+        let v = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]];
+        let mut s = String::from("solid t\n");
+        for f in [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
+            s += "facet normal 0 0 0\nouter loop\n";
+            for i in f {
+                let [x, y, z] = v[i];
+                s += &format!("vertex {x} {y} {z}\n");
+            }
+            s += "endloop\nendfacet\n";
+        }
+        (s + "endsolid t\n").into_bytes()
+    }
+
+    #[test]
+    fn models_turn_with_alt_drag_and_keep_their_view_when_saved() {
+        let (mut app, ctx) = board(&[]);
+        let (models, errors) = loader::parse_models(vec![NamedFile { name: "part.stl".into(), bytes: tetra_stl() }]);
+        assert!(errors.is_empty());
+        app.place_models(models, pos2(0.0, 0.0));
+        app.update_model_renders(&ctx);
+        let key = model_key(&app.items[0]).unwrap();
+        assert!(app.model_renders[&app.items[0].id].key == key && !app.model_renders[&app.items[0].id].sharp);
+
+        // Alt+drag on the model turns its camera, in one undo step, without moving it.
+        let undo_depth = app.undo.len();
+        let start = app.w2s(pos2(0.0, 0.0));
+        app.begin_primary_drag(start, Modifiers::ALT);
+        assert!(matches!(app.drag, Drag::Orbit { .. }));
+        app.continue_drag(start + vec2(80.0, 20.0), Modifiers::ALT);
+        app.end_drag(&ctx);
+        assert_eq!(app.undo.len(), undo_depth + 1);
+        assert_eq!(app.items[0].center, pos2(0.0, 0.0));
+        let Content::Model(m) = &app.items[0].content else { panic!("expected a model") };
+        let view = m.view;
+        assert_ne!(view, model::View::default());
+        // The picture follows the new view.
+        app.update_model_renders(&ctx);
+        assert_eq!(app.model_renders[&app.items[0].id].key, model_key(&app.items[0]).unwrap());
+
+        // A plain drag still moves it.
+        app.begin_primary_drag(start, Modifiers::NONE);
+        assert!(matches!(app.drag, Drag::Move { .. }));
+        app.end_drag(&ctx);
+
+        app.duplicate();
+        reload(&mut app, &ctx);
+        assert_eq!(app.items.len(), 2);
+        let Content::Model(m) = &app.items[0].content else { panic!("expected a model") };
+        assert!((m.view.yaw - view.yaw).abs() < 1e-6 && (m.view.pitch - view.pitch).abs() < 1e-6);
+        assert_eq!((m.file.name.as_str(), m.mesh.triangles()), ("part.stl", 4));
+        let Content::Model(copy) = &app.items[1].content else { panic!("expected a model") };
+        assert!(Arc::ptr_eq(&m.mesh, &copy.mesh));
+        assert_eq!(app.build_scene().files.len(), 1);
+
+        app.undo();
+        app.select_all();
+        app.reset_model_views();
+        assert!(app.items.iter().all(|it| matches!(&it.content, Content::Model(m) if m.view == model::View::default())));
+
+        // How it's drawn is saved too, with the default camera and with a turned one.
+        app.change_model_views(|v| {
+            v.look = model::Look {
+                display: model::Display::Wireframe,
+                lighting: model::Lighting::Headlight,
+                material: model::Material::Clay,
+            }
+        });
+        app.deselect_all();
+        app.items[1].selected = true;
+        app.change_model_views(|v| v.orbit(30.0, 10.0));
+        let looks = |app: &App| -> Vec<model::View> {
+            app.items.iter().filter_map(|it| match &it.content { Content::Model(m) => Some(m.view), _ => None }).collect()
+        };
+        let before = looks(&app);
+        assert!(before.iter().all(|v| v.look.display == model::Display::Wireframe));
+        let json = serde_json::to_string(&app.build_scene()).unwrap();
+        assert!(json.contains("wireframe"), "{json}");
+        reload(&mut app, &ctx);
+        let after = looks(&app);
+        assert_eq!(after.iter().map(|v| v.look).collect::<Vec<_>>(), before.iter().map(|v| v.look).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn free_text_is_placed_formatted_fitted_and_saved() {
+        let (mut app, ctx) = board(&[]);
+        let _ = ctx.run(Default::default(), |_| {});
+        app.zoom = 1.0;
+        let undo_depth = app.undo.len();
+        // Clicking with the Text tool starts a box whose text begins there.
+        app.set_tool(Tool::Text);
+        app.click(pos2(100.0, 50.0), Modifiers::NONE);
+        assert!(app.tool == Tool::Select);
+        let edit = app.textbox_edit.as_mut().expect("editor open");
+        edit.text = "# Case notes\nThe **red** car, *probably*".into();
+        edit.size = 32.0;
+        app.commit_textbox(&ctx);
+        assert_eq!((app.items.len(), app.undo.len()), (1, undo_depth + 1));
+        let it = &app.items[0];
+        let tl = it.center - it.size * 0.5;
+        assert!((tl - (pos2(100.0, 50.0) - Vec2::splat(crate::item::TEXT_PAD))).length() < 1e-3, "{tl:?}");
+        // Two lines, the heading twice as big: taller than two plain rows.
+        assert!(it.size.y > 32.0 * 3.0 && it.size.x > 100.0, "{:?}", it.size);
+        assert_eq!(plain_text(match &it.content {
+            Content::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        }), "Case notes\nThe red car, probably");
+
+        // Ctrl+B on a selection wraps it in markup.
+        let id = Id::new("t");
+        let mut text = String::from("make this bold");
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(5),
+            egui::text::CCursor::new(9),
+        )));
+        state.store(&ctx, id);
+        toggle_marker(&ctx, id, &mut text, "**");
+        assert_eq!(text, "make **this** bold");
+
+        reload(&mut app, &ctx);
+        let Content::Text(t) = &app.items[0].content else { panic!("expected text") };
+        assert_eq!((t.size, t.text.lines().count()), (32.0, 2));
+
+        // Emptying the text removes the box, as one undo step.
+        app.start_text_edit(0);
+        app.textbox_edit.as_mut().unwrap().text = "   ".into();
+        app.commit_textbox(&ctx);
+        assert!(app.items.is_empty());
+        app.undo();
+        assert_eq!(app.items.len(), 1);
+        // A new box left empty goes away without a trace.
+        let depth = app.undo.len();
+        app.add_text(pos2(0.0, 0.0));
+        app.commit_textbox(&ctx);
+        assert_eq!((app.items.len(), app.undo.len()), (1, depth));
+    }
+
+    #[test]
+    fn links_in_text_are_found_under_the_pointer() {
+        let (mut app, ctx) = board(&[]);
+        let _ = ctx.run(Default::default(), |_| {});
+        app.add_text(pos2(0.0, 0.0));
+        app.textbox_edit.as_mut().unwrap().text = "See [the map](https://example.com/map) here".into();
+        app.commit_textbox(&ctx);
+        let it = &app.items[0];
+        let tl = it.center - it.size * 0.5 + Vec2::splat(crate::item::TEXT_PAD) * it.scale;
+        let k = it.scale;
+        let row = DEFAULT_TEXT_SIZE * 0.6 * k;
+        // "See " is not a link; a bit further along, "the map" is; past it, " here" is not.
+        assert_eq!(app.link_at(&ctx, tl + vec2(5.0 * k, row)), None);
+        let on = (5..400).map(|x| tl + vec2(x as f32 * k, row)).find(|&p| app.link_at(&ctx, p).is_some());
+        let on = on.expect("the link is somewhere on the line");
+        assert_eq!(app.link_at(&ctx, on).as_deref(), Some("https://example.com/map"));
+        assert_eq!(app.link_at(&ctx, tl + vec2(it.size.x * k - 12.0 * k, row)), None);
+        // Below the text there is no link.
+        assert_eq!(app.link_at(&ctx, on + vec2(0.0, 3.0 * row)), None);
+        // Only web and mail links are opened.
+        app.open_link(&ctx, "javascript:alert(1)");
+        assert!(app.status.as_ref().is_some_and(|(s, _)| s.starts_with("Not opened")));
+    }
+
+    #[test]
+    fn the_cursor_is_full_height_in_empty_text() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let h = |src: &str| ctx.fonts_mut(|f| f.layout_job(editor_job(src, 48.0, Color32::WHITE, false))).size().y;
+        let one = h("x");
+        assert!(one > 40.0, "{one}");
+        assert!((h("") - one).abs() < 1.0, "{} vs {one}", h(""));
+        // A new empty line is a full line too.
+        assert!((h("x\n") - one * 2.0).abs() < 2.0, "{}", h("x\n"));
+    }
+
+    #[test]
+    fn file_types_and_sizes_read_well() {
+        let f = |name: &str| FileAsset { name: name.into(), bytes: Arc::new(Vec::new()) }.extension();
+        assert_eq!(f("Report.final.DOCX"), "DOCX");
+        assert_eq!((f("Makefile"), f(".bashrc"), f("x.verylongext")), (String::new(), String::new(), String::new()));
+        assert_ne!(file_type_color("PDF"), file_type_color("XYZ"));
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(30 * 1024 * 1024), "30 MB");
+        assert!(loader::is_image_name("a.JPG") && !loader::is_image_name("a.docx"));
+    }
+}
+
+/// A file name for a picture's original bytes: the name it was added with, or else its
+/// title (or "picture") with the extension of its format.
+fn picture_file_name(original: &str, title: &str, bytes: &[u8]) -> String {
+    if !original.trim().is_empty() {
+        return original.trim().to_string();
+    }
+    let ext = image::guess_format(bytes)
+        .ok()
+        .and_then(|f| f.extensions_str().first().copied())
+        .unwrap_or("png");
+    let stem = title.trim();
+    let stem = if stem.is_empty() { "picture" } else { stem };
+    // Drop an extension the title already has, e.g. "photo.jpg".
+    let stem = match stem.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && e.eq_ignore_ascii_case(ext) => s,
+        _ => stem,
+    };
+    format!("{stem}.{ext}")
+}
+
+#[cfg(test)]
+mod picture_name_tests {
+    use super::picture_file_name;
+
+    #[test]
+    fn pictures_are_named_after_their_title_and_format() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0];
+        assert_eq!(picture_file_name("", "", &png), "picture.png");
+        assert_eq!(picture_file_name("", "  Front view ", &jpg), "Front view.jpg");
+        assert_eq!(picture_file_name("", "photo.JPG", &jpg), "photo.jpg");
+        assert_eq!(picture_file_name("", "v1.2", &png), "v1.2.png");
+        assert_eq!(picture_file_name("IMG_0042.jpeg", "Front view", &jpg), "IMG_0042.jpeg");
+    }
+}
+
+/// Whether `ink` reads well enough on `bg` (by relative luminance).
+fn readable(ink: Color32, bg: Color32) -> bool {
+    let lum = |c: Color32| (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0;
+    (lum(ink) - lum(bg)).abs() > 0.4
+}
+
+/// The layout of text `t` at font size `px` (screen), wrapped at its width if it has one.
+fn text_job(t: &TextData, px: f32, bold: bool) -> LayoutJob {
+    let mut job = rich_job(&t.text, px, t.color, bold);
+    if let Some(w) = t.wrap {
+        job.wrap.max_width = (w * px / t.size.max(0.01)).max(1.0);
+    }
+    job
 }

@@ -14,6 +14,30 @@ pub struct ImageAsset {
     pub texture: TextureHandle,
     /// Original pixel size (the texture may be downscaled).
     pub size: Vec2,
+    /// Hash of `bytes`, to recognise the same picture in another copy of the board.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub hash: u64,
+    /// The original file name (`photo.jpg`), for saving it back out; empty if unknown.
+    pub name: String,
+    /// Length of the encoded picture (also known before `bytes` arrive).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub len: usize,
+    /// A placeholder while the picture loads (web build): `texture` is plain grey, and
+    /// `bytes` is empty if the picture is to be fetched from the server. Swapped for the real picture when it's decoded.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub pending: bool,
+}
+
+/// A content hash of some bytes (stable within one run of the app).
+/// The size a picture's placeholder gets when the board doesn't say (older boards).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const GUESSED_PICTURE_SIZE: Vec2 = Vec2::new(800.0, 600.0);
+
+pub fn bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone)]
@@ -24,10 +48,115 @@ pub struct StrokeData {
     pub width: f32,
 }
 
+/// A text note: a coloured card with wrapped text.
+#[derive(Clone)]
+/// An arbitrary file attached to the board, stored with it byte for byte.
+pub struct FileAsset {
+    /// The original file name, e.g. `report.docx`.
+    pub name: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl FileAsset {
+    /// The upper-cased extension, e.g. `DOCX`; empty when there is none.
+    pub fn extension(&self) -> String {
+        match self.name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 5 => ext.to_uppercase(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Local size of a new note and of a file card, in board pixels.
+pub const NOTE_SIZE: Vec2 = vec2(260.0, 180.0);
+pub const FILE_CARD_SIZE: Vec2 = vec2(300.0, 84.0);
+/// Text size and margin on notes, in local board pixels.
+pub const NOTE_FONT: f32 = 16.0;
+pub const NOTE_PAD: f32 = 14.0;
+
+/// A human-readable byte count: `512 B`, `14.2 KB`, `3.1 MB`.
+pub fn format_bytes(n: usize) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v < 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
+}
+
+/// Black or white, whichever reads better on `bg`.
+pub fn ink_on(bg: Color32) -> Color32 {
+    let lum = bg.r() as u32 * 3 + bg.g() as u32 * 6 + bg.b() as u32;
+    if lum > 1500 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// A 3D model: the original file (kept for saving and opening), its mesh and the camera.
+/// The board shows a rendered picture of it (see `App::model_renders`).
+#[derive(Clone)]
+pub struct ModelData {
+    pub file: Arc<FileAsset>,
+    pub mesh: Arc<crate::model::Mesh>,
+    pub view: crate::model::View,
+}
+
+/// Text on the board, with light formatting (see `crate::rich`), optionally on a coloured
+/// background (what used to be a separate "note").
+#[derive(Clone)]
+pub struct TextData {
+    /// The text with its markup, as typed.
+    pub text: String,
+    /// Font size in local board pixels.
+    pub size: f32,
+    pub color: Color32,
+    /// A coloured box behind the text.
+    pub bg: Option<Color32>,
+    /// Lines wrap at this width (local board pixels); otherwise only at line breaks.
+    pub wrap: Option<f32>,
+}
+
+impl TextData {
+    pub fn new(text: String, size: f32, color: Color32) -> Self {
+        Self { text, size, color, bg: None, wrap: None }
+    }
+
+    /// Room around the text inside its box, in local board pixels.
+    pub fn pad(&self) -> f32 {
+        if self.bg.is_some() {
+            TEXT_BG_PAD
+        } else {
+            TEXT_PAD
+        }
+    }
+}
+
+/// Room around free text inside its box, in local board pixels.
+pub const TEXT_PAD: f32 = 4.0;
+/// The same, for text on a background.
+pub const TEXT_BG_PAD: f32 = 14.0;
+
+/// Local size of a new 3D model card, in board pixels.
+pub const MODEL_SIZE: Vec2 = vec2(400.0, 400.0);
+
 #[derive(Clone)]
 pub enum Content {
     Image(Arc<ImageAsset>),
     Stroke(StrokeData),
+    File(Arc<FileAsset>),
+    Model(ModelData),
+    Text(TextData),
 }
 
 #[derive(Clone)]
@@ -136,6 +265,8 @@ impl TitleBar {
 /// A connection between two items (by id): a line between two pins stuck to the items.
 #[derive(Clone)]
 pub struct Link {
+    /// Stable across saves, so people editing the same board can merge their changes.
+    pub id: u64,
     pub from: u64,
     pub to: u64,
     /// Pin positions in each item's content coordinates (see `Item::world_to_content`).
@@ -230,18 +361,18 @@ impl Item {
     }
 
     /// A world point in content coordinates: source pixels for images (so it stays on the same
-    /// spot of the picture through cropping), local unscaled coordinates for strokes.
+    /// spot of the picture through cropping), local unscaled coordinates for everything else.
     pub fn world_to_content(&self, w: Pos2) -> Pos2 {
         match &self.content {
             Content::Image(a) => self.world_to_px(a.size, w),
-            Content::Stroke(_) => self.world_to_local(w).to_pos2(),
+            _ => self.world_to_local(w).to_pos2(),
         }
     }
 
     pub fn content_to_world(&self, p: Pos2) -> Pos2 {
         match &self.content {
             Content::Image(a) => self.px_to_world(a.size, p),
-            Content::Stroke(_) => self.local_to_world(p.to_vec2()),
+            _ => self.local_to_world(p.to_vec2()),
         }
     }
 
@@ -249,7 +380,7 @@ impl Item {
     pub fn clamp_content(&self, p: Pos2) -> Pos2 {
         match &self.content {
             Content::Image(a) => self.crop_px(a.size).clamp(p),
-            Content::Stroke(_) => Rect::from_center_size(Pos2::ZERO, self.size).clamp(p),
+            _ => Rect::from_center_size(Pos2::ZERO, self.size).clamp(p),
         }
     }
 
@@ -284,6 +415,14 @@ impl Item {
 
     pub fn is_stroke(&self) -> bool {
         matches!(self.content, Content::Stroke(_))
+    }
+
+    pub fn is_model(&self) -> bool {
+        matches!(self.content, Content::Model(_))
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.content, Content::Text(_))
     }
 
     /// Visible part of an image of source size `full`, in source pixels.
@@ -570,7 +709,7 @@ mod tests {
             Default::default(),
         );
         let full = vec2(400.0, 200.0);
-        let asset = Arc::new(ImageAsset { bytes: Arc::new(vec![]), texture, size: full });
+        let asset = Arc::new(ImageAsset { bytes: Arc::new(vec![]), texture, size: full, hash: 0, len: 0, pending: false, name: String::new() });
         let mut it = Item::new(1, Content::Image(asset), pos2(100.0, 50.0), full);
         it.scale = 0.5;
         it.rotation = 0.4;
@@ -595,5 +734,126 @@ mod tests {
         it.set_crop_px(&orig, full, Rect::from_min_max(pos2(100.0, 50.0), pos2(300.0, 150.0)), false);
         assert_eq!(it.center, orig.center);
         assert_eq!(it.size, orig.size);
+    }
+}
+
+// ------------------------------------------------------------------ merging
+
+/// The parts of an item that merge independently when two people edit the same board: one
+/// person can move a card while another retitles it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Position, scale, rotation and flips.
+    Placement,
+    /// What it shows, with its local size and crop (they change together).
+    Content,
+    /// Title, title edge and label colour.
+    Label,
+    /// The group it belongs to.
+    Group,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const PARTS: [Part; 4] = [Part::Placement, Part::Content, Part::Label, Part::Group];
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn same_content(a: &Content, b: &Content) -> bool {
+    match (a, b) {
+        (Content::Image(x), Content::Image(y)) => Arc::ptr_eq(x, y) || x.hash == y.hash,
+        (Content::Stroke(x), Content::Stroke(y)) => {
+            (Arc::ptr_eq(&x.points, &y.points) || x.points == y.points) && x.color == y.color && x.width == y.width
+        }
+        (Content::Text(x), Content::Text(y)) => {
+            x.text == y.text && x.size == y.size && x.color == y.color && x.bg == y.bg && x.wrap == y.wrap
+        }
+        (Content::File(x), Content::File(y)) => {
+            Arc::ptr_eq(x, y) || (x.name == y.name && (Arc::ptr_eq(&x.bytes, &y.bytes) || x.bytes == y.bytes))
+        }
+        (Content::Model(x), Content::Model(y)) => {
+            x.view == y.view
+                && (Arc::ptr_eq(&x.file, &y.file)
+                    || (x.file.name == y.file.name
+                        && (Arc::ptr_eq(&x.file.bytes, &y.file.bytes) || x.file.bytes == y.file.bytes)))
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl Item {
+    /// Whether `part` is the same in both (selection doesn't count).
+    pub fn same_part(&self, o: &Item, part: Part) -> bool {
+        match part {
+            Part::Placement => {
+                self.center == o.center
+                    && self.scale == o.scale
+                    && self.rotation == o.rotation
+                    && self.flip_x == o.flip_x
+                    && self.flip_y == o.flip_y
+            }
+            Part::Content => self.size == o.size && self.crop == o.crop && same_content(&self.content, &o.content),
+            Part::Label => self.title == o.title && self.title_edge == o.title_edge && self.tag == o.tag,
+            Part::Group => self.group == o.group,
+        }
+    }
+
+    /// Whether everything that is saved is the same.
+    pub fn same_saved(&self, o: &Item) -> bool {
+        PARTS.iter().all(|&p| self.same_part(o, p))
+    }
+
+    pub fn copy_part(&mut self, from: &Item, part: Part) {
+        match part {
+            Part::Placement => {
+                self.center = from.center;
+                self.scale = from.scale;
+                self.rotation = from.rotation;
+                self.flip_x = from.flip_x;
+                self.flip_y = from.flip_y;
+            }
+            Part::Content => {
+                self.content = from.content.clone();
+                self.size = from.size;
+                self.crop = from.crop;
+            }
+            Part::Label => {
+                self.title = from.title.clone();
+                self.title_edge = from.title_edge;
+                self.tag = from.tag;
+            }
+            Part::Group => self.group = from.group,
+        }
+    }
+
+    /// Three-way merge of one item, part by part: a part changed only by them is theirs,
+    /// anything else stays as it is here (`self` is mine).
+    pub fn merged(&self, base: &Item, theirs: &Item) -> Item {
+        let mut out = self.clone();
+        for p in PARTS {
+            if self.same_part(base, p) {
+                out.copy_part(theirs, p);
+            }
+        }
+        out
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl Link {
+    pub fn same_saved(&self, o: &Link) -> bool {
+        self.from == o.from
+            && self.to == o.to
+            && self.from_at == o.from_at
+            && self.to_at == o.to_at
+            && self.color == o.color
+            && self.arrow == o.arrow
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl Group {
+    pub fn same_saved(&self, o: &Group) -> bool {
+        self.rect == o.rect && self.pad == o.pad
     }
 }

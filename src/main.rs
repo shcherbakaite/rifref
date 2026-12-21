@@ -4,7 +4,12 @@ mod app;
 mod export;
 mod item;
 mod loader;
+// Merging shared boards is web-only for now; the desktop build keeps it for its tests.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod merge;
+mod model;
 mod pdf;
+mod rich;
 mod scene;
 mod smooth;
 mod task;

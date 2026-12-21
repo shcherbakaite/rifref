@@ -18,8 +18,13 @@ use eframe::egui::{vec2, Color32, FontDefinitions, FontFamily, Pos2, Rect, Vec2}
 use image::{DynamicImage, ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{group_color, ARROW_PX, GROUP_PX, LINK_PX, PIN_PX, TAG_COLORS};
-use crate::item::{Content, ImageAsset, Item, TitleBar};
+use crate::app::{
+    file_type_color, group_color, ARROW_PX, FILE_CARD_COLOR, GROUP_PX, LINK_COLOR, LINK_PX, NOTE_LINE,
+    PIN_PX, TAG_COLORS,
+};
+use crate::item::{
+    format_bytes, ink_on, rotate, Content, ImageAsset, Item, TitleBar,
+};
 use crate::loader;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::loader::LoadMsg;
@@ -260,7 +265,12 @@ impl Exporter {
         }
         let visible = |it: &&Item| it.world_aabb().intersects(region);
         for it in board.items.iter().filter(|it| !it.is_stroke()).filter(visible) {
-            self.draw_image(page, it);
+            match &it.content {
+                Content::File(_) => self.draw_file(page, it),
+                Content::Model(_) => self.draw_model(page, it),
+                Content::Text(_) => self.draw_text(page, it),
+                _ => self.draw_image(page, it),
+            }
             self.draw_card(page, it);
         }
         let reach = page.px(PIN_PX * 2.0);
@@ -360,6 +370,126 @@ impl Exporter {
         id
     }
 
+    /// A 3D model, rendered for the page at the resolution cap (300 dpi when uncapped, at most
+    /// 2048 pixels a side).
+    fn draw_model(&mut self, page: &mut Page, it: &Item) {
+        let Content::Model(m) = &it.content else {
+            return;
+        };
+        let shown_pt = it.size * it.scale.abs() * page.scale;
+        let dpi = self.opts.max_dpi.unwrap_or(300) as f32;
+        let side = ((shown_pt.x.max(shown_pt.y) * dpi / 72.0).ceil() as u32).clamp(64, 2048);
+        let img = DynamicImage::ImageRgba8(crate::model::render(&m.mesh, m.view, side, 2));
+        let id = self.write_image(&img, false);
+        let h = it.size * 0.5;
+        let tl = it.local_to_world(vec2(-h.x, -h.y));
+        let tr = it.local_to_world(vec2(h.x, -h.y));
+        let bl = it.local_to_world(vec2(-h.x, h.y));
+        let (u, v) = (tr - tl, tl - bl);
+        page.ops.push_str("q\n");
+        page.op(&[u.x, u.y, v.x, v.y, bl.x, bl.y], "cm");
+        let _ = writeln!(page.ops, "/Im{id} Do\nQ");
+        page.images.insert(id);
+    }
+
+    /// Free text, line by line, bold and italic as on the board (see `App::draw_text`).
+    fn draw_text(&self, page: &mut Page, it: &Item) {
+        let Content::Text(t) = &it.content else {
+            return;
+        };
+        let at = |x: f32, y: f32| it.center + rotate(vec2(x, y) * it.scale, it.rotation);
+        let h = it.size * 0.5;
+        if let Some(bg) = t.bg {
+            let paper = [at(-h.x, -h.y), at(h.x, -h.y), at(h.x, h.y), at(-h.x, h.y)];
+            page.fill_path(&paper, bg);
+            page.stroke_path(&paper, true, page.px(1.0), bg.gamma_multiply(0.7), false);
+        }
+        let along = rotate(vec2(1.0, 0.0), it.rotation);
+        let up = rotate(vec2(0.0, -1.0), it.rotation);
+        let pad = t.pad();
+        let mut top = at(pad - h.x, pad - h.y);
+        let base = t.size * it.scale;
+        let max_w = t.wrap.map_or(f32::INFINITY, |w| w * it.scale);
+        for (line, raw) in crate::rich::lines(&t.text).iter().zip(t.text.split('\n')) {
+            let scale = line.iter().map(|r| r.style.scale).fold(crate::rich::line_scale(raw), f32::max);
+            let line_h = self.fonts.row_height(base * scale);
+            let mut pen = 0.0;
+            for run in line {
+                let style = run.style;
+                let size = base * style.scale;
+                let (shear, bold) = (if style.italic { 0.2 } else { 0.0 }, if style.bold { size * 0.045 } else { 0.0 });
+                let ink = if run.url.is_some() { LINK_COLOR } else { t.color };
+                // Word by word, so wrapped text breaks between words as on the board.
+                for word in run.text.split_inclusive(' ') {
+                    let w = self.fonts.width(word, size);
+                    if pen > 0.0 && pen + self.fonts.width(word.trim_end(), size) > max_w {
+                        top -= up * line_h;
+                        pen = 0.0;
+                        if word.trim().is_empty() {
+                            continue;
+                        }
+                    }
+                    let glyphs = self.fonts.layout(word, size, f32::INFINITY);
+                    let baseline = self.fonts.baseline(size, line_h);
+                    let start = top + along * pen + up * baseline;
+                    self.fonts.draw_glyphs(page, glyphs, start, along, up, size, ink, shear, bold);
+                    if run.url.is_some() {
+                        // Links are underlined, as on the board.
+                        let under = start - up * (size * 0.12);
+                        page.stroke_path(&[under, under + along * w], false, (size * 0.06).max(page.px(0.75)), ink, false);
+                    }
+                    pen += w;
+                }
+            }
+            top -= up * line_h;
+        }
+    }
+
+    /// A file card: the icon with the file type, the name and the size (see `App::draw_file`).
+    fn draw_file(&self, page: &mut Page, it: &Item) {
+        let Content::File(f) = &it.content else {
+            return;
+        };
+        let at = |x: f32, y: f32| it.center + rotate(vec2(x, y) * it.scale, it.rotation);
+        let h = it.size * 0.5;
+        let card = [at(-h.x, -h.y), at(h.x, -h.y), at(h.x, h.y), at(-h.x, h.y)];
+        page.fill_path(&card, FILE_CARD_COLOR);
+        page.stroke_path(&card, true, page.px(1.0), Color32::from_gray(90), false);
+        let pad = (h.y * 0.2).min(h.x * 0.2);
+        let ih = h.y * 2.0 - pad * 2.0;
+        let iw = (ih * 0.78).min(h.x);
+        let (x0, y0) = (-h.x + pad, -h.y + pad);
+        let fold = iw * 0.3;
+        let ext = f.extension();
+        let icon = file_type_color(&ext);
+        let sheet = [
+            at(x0, y0),
+            at(x0 + iw - fold, y0),
+            at(x0 + iw, y0 + fold),
+            at(x0 + iw, y0 + ih),
+            at(x0, y0 + ih),
+        ];
+        page.fill_path(&sheet, icon);
+        page.fill_path(&[at(x0 + iw - fold, y0), at(x0 + iw, y0 + fold), at(x0 + iw - fold, y0 + fold)], icon.gamma_multiply(0.6));
+        let along = rotate(vec2(1.0, 0.0), it.rotation);
+        let up = rotate(vec2(0.0, -1.0), it.rotation);
+        let s = it.scale;
+        let ext_size = ih * 0.24 * s;
+        let ext_w = self.fonts.width(&ext, ext_size).min(iw * 0.9 * s);
+        let ext_at = at(x0, y0 + ih * 0.55) + along * ((iw * s - ext_w) * 0.5);
+        self.fonts.draw_line(page, &ext, ext_at, along, up, ext_size, ext_size * NOTE_LINE, iw * 0.9 * s, Color32::WHITE);
+        let tx = x0 + iw + pad;
+        let tw = (h.x - pad - tx) * s;
+        if tw <= 0.0 {
+            return;
+        }
+        let name_size = (ih * 0.3).min(22.0) * s;
+        let info_size = name_size * 0.72;
+        self.fonts.draw_line(page, &f.name, at(tx, y0 + ih * 0.08), along, up, name_size, name_size * NOTE_LINE, tw, Color32::from_gray(235));
+        let info = format_bytes(f.bytes.len());
+        self.fonts.draw_line(page, &info, at(tx, y0 + ih * 0.58), along, up, info_size, info_size * NOTE_LINE, tw, Color32::from_gray(150));
+    }
+
     /// Title bar and coloured border of a titled or labelled image (see `App::draw_card`).
     fn draw_card(&self, page: &mut Page, it: &Item) {
         if it.title.is_empty() && it.tag.is_none() {
@@ -374,9 +504,7 @@ impl Exporter {
         let corners = bar.corners();
         page.fill_path(&corners, tag);
         page.stroke_path(&corners, true, outline, tag, false);
-        let lum = tag.r() as u32 * 3 + tag.g() as u32 * 6 + tag.b() as u32;
-        let ink = if lum > 1500 { Color32::BLACK } else { Color32::WHITE };
-        self.fonts.draw_title(page, &it.title, &bar, ink);
+        self.fonts.draw_title(page, &it.title, &bar, ink_on(tag));
     }
 }
 
@@ -630,6 +758,71 @@ impl Fonts {
         Vec::new()
     }
 
+    /// Width of `text` at `size`, in board units.
+    fn width(&self, text: &str, size: f32) -> f32 {
+        if self.faces.is_empty() {
+            return 0.0;
+        }
+        self.layout(text, size, f32::INFINITY)
+            .last()
+            .map(|&(i, g, pen)| pen + self.faces[i].0.h_advance_unscaled(g) * self.units(i, size))
+            .unwrap_or(0.0)
+    }
+
+    /// `text` broken into lines no wider than `max_len`: at its line breaks, between words,
+    /// and inside words too long for a line.
+    fn wrap(&self, text: &str, size: f32, max_len: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for para in text.lines() {
+            let mut line = String::new();
+            for word in para.split(' ') {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if self.width(&candidate, size) <= max_len {
+                    line = candidate;
+                    continue;
+                }
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                // Break a word that doesn't fit on a line of its own.
+                for c in word.chars() {
+                    line.push(c);
+                    if self.width(&line, size) > max_len && line.chars().count() > 1 {
+                        line.pop();
+                        lines.push(std::mem::replace(&mut line, c.to_string()));
+                    }
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// One line of text whose top-left corner is `origin`, in a box `line_h` tall, running
+    /// along `along` with its "up" being `up`; shortened with an ellipsis to fit `max_len`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line(
+        &self,
+        page: &mut Page,
+        text: &str,
+        origin: Pos2,
+        along: Vec2,
+        up: Vec2,
+        size: f32,
+        line_h: f32,
+        max_len: f32,
+        ink: Color32,
+    ) {
+        if self.faces.is_empty() || text.is_empty() {
+            return;
+        }
+        let (f, _) = &self.faces[0];
+        let k = self.units(0, size);
+        let baseline = -line_h * 0.5 - (f.ascent_unscaled() + f.descent_unscaled()) * k * 0.5;
+        let glyphs = self.layout(text, size, max_len.max(0.0));
+        self.draw_glyphs(page, glyphs, origin + up * baseline, along, up, size, ink, 0.0, 0.0);
+    }
+
     /// A card's title on its bar, as filled glyph outlines.
     fn draw_title(&self, page: &mut Page, title: &str, bar: &TitleBar, ink: Color32) {
         if self.faces.is_empty() {
@@ -643,16 +836,59 @@ impl Fonts {
         let baseline = -bar.height * 0.5 - (f.ascent_unscaled() + f.descent_unscaled()) * k * 0.5;
         let start = bar.origin + bar.along * pad + bar.up * baseline;
         let glyphs = self.layout(title, size, bar.text_length(pad).max(0.0));
+        self.draw_glyphs(page, glyphs, start, bar.along, bar.up, size, ink, 0.0, 0.0);
+    }
+
+    /// Row height of text of `size`, as egui lays it out.
+    fn row_height(&self, size: f32) -> f32 {
+        let Some((f, tweak)) = self.faces.first() else {
+            return size;
+        };
+        let (a, d, g) = (f.ascent_unscaled(), f.descent_unscaled(), f.line_gap_unscaled());
+        size * tweak * (a - d + g) / (a - d).max(1.0)
+    }
+
+    /// Where the baseline of text of `size` lies below the top of a row `line_h` tall
+    /// (negative: down, along `up`).
+    fn baseline(&self, size: f32, line_h: f32) -> f32 {
+        let Some((f, _)) = self.faces.first() else {
+            return -size;
+        };
+        let k = self.units(0, size);
+        -line_h * 0.5 - (f.ascent_unscaled() + f.descent_unscaled()) * k * 0.5
+    }
+
+    /// Glyphs from `layout` as filled outlines, starting on the baseline at `start`. `shear`
+    /// slants them (italic); `bold` > 0 also strokes their outlines that wide.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyphs(
+        &self,
+        page: &mut Page,
+        glyphs: Vec<(usize, GlyphId, f32)>,
+        start: Pos2,
+        along: Vec2,
+        up: Vec2,
+        size: f32,
+        ink: Color32,
+        shear: f32,
+        bold: f32,
+    ) {
         if glyphs.is_empty() {
             return;
         }
         page.fill_color(ink);
+        if bold > 0.0 {
+            let rgb = page.rgb(ink);
+            page.op(&rgb, "RG");
+            page.op(&[bold], "w");
+            page.op(&[1.0], "j");
+        }
         for (i, g, pen) in glyphs {
             let Some(outline) = self.faces[i].0.outline(g) else {
                 continue;
             };
             let k = self.units(i, size);
-            let at = |p: ab_glyph::Point| start + bar.along * (pen + p.x * k) + bar.up * (p.y * k);
+            let at = |p: ab_glyph::Point| start + along * (pen + (p.x + shear * p.y) * k) + up * (p.y * k);
             let mut last: Option<ab_glyph::Point> = None;
             for curve in &outline.curves {
                 let (p0, end) = match curve {
@@ -680,7 +916,7 @@ impl Fonts {
                 last = Some(end);
             }
         }
-        page.ops.push_str("f\n");
+        page.ops.push_str(if bold > 0.0 { "B\n" } else { "f\n" });
     }
 }
 
@@ -799,13 +1035,91 @@ mod tests {
 
     /// Exports a board and renders the PDF back with hayro (via the importer).
     #[test]
+    fn notes_and_file_cards_are_exported() {
+        let ctx = egui::Context::default();
+        let note = Item::new(
+            1,
+            Content::Text({
+                let mut t = crate::item::TextData::new(
+                    "A fairly long note that has to wrap onto several lines\nand a second paragraph".into(),
+                    16.0,
+                    Color32::BLACK,
+                );
+                t.bg = Some(Color32::from_rgb(250, 228, 130));
+                t.wrap = Some(232.0);
+                t
+            }),
+            pos2(130.0, 90.0),
+            crate::item::NOTE_SIZE,
+        );
+        let asset = crate::item::FileAsset { name: "evidence.xlsx".into(), bytes: Arc::new(vec![0; 2048]) };
+        let file = Item::new(2, Content::File(Arc::new(asset)), pos2(150.0, 250.0), crate::item::FILE_CARD_SIZE);
+        let board = Board { items: vec![note, file], links: vec![], groups: vec![], background: Color32::BLACK };
+        let fonts = Fonts::load();
+        let lines = fonts.wrap("A fairly long note that has to wrap onto several lines\nx", 16.0, 232.0);
+        assert!(lines.len() >= 3 && lines.iter().all(|l| fonts.width(l, 16.0) <= 232.0), "{lines:?}");
+        let pdf = render(&board, &[Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 300.0))], &Options::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::pdf::import("t.pdf".into(), Arc::new(pdf), vec![0], 96, Pos2::ZERO, 4096, tx, ctx);
+        let loader::LoadMsg::Images { images, errors, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() else {
+            panic!("unexpected message");
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        let im = &images[0].image;
+        let at = |x: usize, y: usize| im.pixels[y * im.size[0] + x];
+        // Note paper (away from the text), the file card and the green spreadsheet icon.
+        let paper = at(240, 160);
+        assert!(paper.r() > 200 && paper.g() > 190 && paper.b() < 170, "{paper:?}");
+        let card = at(280, 250);
+        assert!(card.r() < 70 && card.g() < 70 && card.b() < 80 && card.b() > 30, "{card:?}");
+        let icon = at(16, 250);
+        assert!(icon.g() > 120 && icon.r() < 80, "{icon:?}");
+        // Some text was drawn on the note.
+        let dark = (20..240).flat_map(|x| (55..75).map(move |y| (x, y))).filter(|&(x, y)| at(x, y).r() < 100).count();
+        assert!(dark > 30, "{dark}");
+    }
+
+    #[test]
+    fn bold_text_prints_heavier_than_regular() {
+        let ctx = egui::Context::default();
+        let text = |src: &str, y: f32| {
+            let data = crate::item::TextData::new(src.into(), 40.0, Color32::BLACK);
+            Item::new(1, Content::Text(data), pos2(150.0, y), vec2(280.0, 60.0))
+        };
+        let board = Board {
+            items: vec![text("HHHHHH", 40.0), text("**HHHHHH**", 140.0), text("*HHHHHH*", 240.0)],
+            links: vec![],
+            groups: vec![],
+            background: Color32::WHITE,
+        };
+        let pdf = render(&board, &[Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 300.0))], &Options::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::pdf::import("t.pdf".into(), Arc::new(pdf), vec![0], 96, Pos2::ZERO, 4096, tx, ctx);
+        let loader::LoadMsg::Images { images, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() else {
+            panic!("unexpected message");
+        };
+        let im = &images[0].image;
+        let ink = |y0: usize| {
+            (0..300)
+                .flat_map(|x| (y0..y0 + 90).map(move |y| (x, y)))
+                .filter(|&(x, y)| im.pixels[y * im.size[0] + x].r() < 128)
+                .count()
+        };
+        let (regular, bold, italic) = (ink(5), ink(105), ink(205));
+        assert!(regular > 200, "{regular}");
+        assert!(bold as f32 > regular as f32 * 1.15, "{bold} vs {regular}");
+        // Slanted, not heavier.
+        assert!((italic as f32 - regular as f32).abs() < regular as f32 * 0.15, "{italic} vs {regular}");
+    }
+
+    #[test]
     fn exported_pages_render_back() {
         let ctx = egui::Context::default();
         let texture = ctx.load_texture("t", egui::ColorImage::filled([2, 2], Color32::WHITE), Default::default());
         // Left half red, right half blue; the right half is cropped away.
         let bytes = png(200, 100, |x, _| if x < 100 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
         let size = vec2(200.0, 100.0);
-        let asset = Arc::new(ImageAsset { bytes: Arc::new(bytes), texture, size });
+        let asset = Arc::new(ImageAsset { hash: crate::item::bytes_hash(&bytes), len: bytes.len(), pending: false, name: String::new(), bytes: Arc::new(bytes), texture, size });
         let mut img = Item::new(1, Content::Image(asset), pos2(50.0, 50.0), size);
         let orig = img.clone();
         img.set_crop_px(&orig, size, Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)), true);

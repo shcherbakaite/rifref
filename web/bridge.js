@@ -1,5 +1,5 @@
 // Browser glue for the RifRef web build: file picking, downloads, clipboard images, the page
-// title and unsaved-changes guard, and saving boards to Google Drive.
+// title and unsaved-changes guard, and saving boards to Google Drive or the hosting server.
 //
 // Everything is exposed on `window.rifref`; the Rust side binds to it in src/web.rs.
 //
@@ -74,12 +74,11 @@
     if (waker) waker();
   }
 
-  async function queueImageFiles(files) {
+  // Pasted images keep their type as extension; other files (attached by the app) their name.
+  async function queuePastedFiles(files) {
     for (const f of files) {
-      if (f.type.startsWith("image/")) {
-        const ext = f.type.split("/")[1] || "png";
-        pasted.push({ name: f.name || "pasted." + ext, data: new Uint8Array(await f.arrayBuffer()) });
-      }
+      const ext = f.type.startsWith("image/") ? f.type.split("/")[1] || "png" : "bin";
+      pasted.push({ name: f.name || "pasted." + ext, data: new Uint8Array(await f.arrayBuffer()) });
     }
     wake();
   }
@@ -89,14 +88,17 @@
     "paste",
     (e) => {
       const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
-      if (files.some((f) => f.type.startsWith("image/"))) {
-        queueImageFiles(files);
+      if (files.length > 0) {
+        // Keep egui from also pasting the clipboard's text (often the file name) as a note.
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        queuePastedFiles(files);
       }
     },
     true
   );
 
-  /// Images pasted since the last call, as [{name, data}], or null.
+  /// Images and files pasted since the last call, as [{name, data}], or null.
   function takePasted() {
     if (pasted.length === 0) return null;
     const out = pasted;
@@ -151,7 +153,7 @@
 
   // Browser shortcuts that clash with RifRef's (bookmark, search bar, find next, page info,
   // history, page zoom). eframe already keeps Ctrl+O/S/P. Ctrl+N/T/W belong to the browser and can't be taken.
-  const TAKEN_KEYS = new Set(["d", "e", "g", "i", "y", "0", "=", "+", "-"]);
+  const TAKEN_KEYS = new Set(["b", "d", "e", "g", "i", "y", "0", "=", "+", "-"]);
   window.addEventListener(
     "keydown",
     (e) => {
@@ -161,6 +163,31 @@
     },
     true
   );
+
+  // ---------------------------------------------------------------- pictures
+
+  /// Decode a picture with the browser's decoder (fast, and off the page's thread), scaled
+  /// to fit in `maxSide`. Resolves to {width, height, origWidth, origHeight, rgba}; rejects
+  /// for formats the browser can't read, which the app then decodes itself.
+  async function decodeImage(bytes, maxSide) {
+    const blob = new Blob([new Uint8Array(bytes)]); // copy: the wasm memory view may move
+    const bmp = await createImageBitmap(blob, { imageOrientation: "from-image", premultiplyAlpha: "none" });
+    try {
+      const ow = bmp.width;
+      const oh = bmp.height;
+      const s = Math.min(1, maxSide / Math.max(ow, oh));
+      const w = Math.max(1, Math.round(ow * s));
+      const h = Math.max(1, Math.round(oh * s));
+      const canvas = new OffscreenCanvas(w, h);
+      const g = canvas.getContext("2d", { willReadFrequently: true });
+      g.imageSmoothingQuality = "high";
+      g.drawImage(bmp, 0, 0, w, h);
+      const data = g.getImageData(0, 0, w, h).data;
+      return { width: w, height: h, origWidth: ow, origHeight: oh, rgba: new Uint8Array(data.buffer) };
+    } finally {
+      bmp.close();
+    }
+  }
 
   // ------------------------------------------------------------ Google Drive
 
@@ -401,6 +428,137 @@
     folderId = null;
   }
 
+  // ------------------------------------------------------- the hosting server
+
+  // When the page is served by rifref-server (see server/), boards can also be kept on the
+  // server, under ./api/boards. On a static host (GitHub Pages) that path doesn't exist and
+  // the option stays hidden.
+  const SERVER_API = "./api/boards";
+  let serverAvailable = false;
+  // Identifies this tab to the server, which counts who has a board open.
+  const CLIENT = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+  /// The board named in the address, `#board=<id>` (links to a shared board), or "".
+  function linkedBoard() {
+    const m = location.hash.match(/board=([A-Za-z0-9_-]+)/);
+    return m ? m[1] : "";
+  }
+
+  /// Show the open board in the address without reloading ("" clears it).
+  function setLinkedBoard(id) {
+    const url = location.pathname + location.search + (id ? "#board=" + id : "");
+    if (url !== location.pathname + location.search + location.hash) history.replaceState(null, "", url);
+  }
+
+  // Pasting another board's link into the address bar opens that board.
+  window.addEventListener("hashchange", () => location.reload());
+
+  fetch(SERVER_API, { method: "GET", cache: "no-store" })
+    .then((r) => {
+      serverAvailable = r.ok && (r.headers.get("Content-Type") || "").startsWith("application/json");
+      wake();
+    })
+    .catch(() => {});
+
+  function serverIsAvailable() {
+    return serverAvailable;
+  }
+
+  async function serverError(r) {
+    let detail = "";
+    try {
+      detail = (await r.text()).trim();
+    } catch (_) {}
+    return new Error(`server: ${detail || "HTTP " + r.status}`);
+  }
+
+  /// The boards on the server, newest first, as a JSON string of [{id, name, modifiedTime, size}].
+  async function serverList() {
+    const r = await fetch(SERVER_API, { cache: "no-store" });
+    if (!r.ok) throw await serverError(r);
+    return await r.text();
+  }
+
+  /// A board's bytes and revision, as {data: Uint8Array, rev}.
+  async function serverLoad(id) {
+    const r = await fetch(`${SERVER_API}/${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!r.ok) throw await serverError(r);
+    let name = "";
+    try {
+      name = decodeURIComponent(r.headers.get("X-Name") || "");
+    } catch (_) {}
+    return { data: new Uint8Array(await r.arrayBuffer()), rev: Number(r.headers.get("X-Rev") || 0), name };
+  }
+
+  /// The board's current revision on the server and how many others have it open, as a
+  /// JSON string {rev, viewers}. Called every few seconds while a shared board is open.
+  async function serverRev(id) {
+    const r = await fetch(`${SERVER_API}/${encodeURIComponent(id)}/rev?client=${CLIENT}`, { cache: "no-store" });
+    if (!r.ok) throw await serverError(r);
+    return await r.text();
+  }
+
+  /// Create (id null) or overwrite a board. With `rev` (the revision this board was loaded or
+  /// last saved at) the server refuses the save if someone else saved since: the promise then
+  /// rejects with the message "conflict". Without it the save always wins.
+  /// Resolves to a JSON string {id, name, rev}.
+  /// The build this page is, as the server marked it; sent with saves so the server can turn
+  /// away a page left open from before an update.
+  const BUILD = document.querySelector('meta[name="rifref-build"]')?.content || "";
+
+  async function serverSave(id, name, bytes, rev) {
+    const data = new Uint8Array(bytes); // copy: the wasm memory view may move
+    const url = (id ? `${SERVER_API}/${encodeURIComponent(id)}` : SERVER_API) + `?name=${encodeURIComponent(name)}`;
+    const headers = { "Content-Type": BOARD_MIME, "X-RifRef-Build": BUILD };
+    if (id && rev != null) headers["If-Match"] = String(rev);
+    const r = await fetch(url, { method: id ? "PUT" : "POST", body: data, headers });
+    if (r.status === 409) throw new Error("conflict");
+    if (r.status === 426) throw new Error("outdated");
+    if (!r.ok) throw await serverError(r);
+    return await r.text();
+  }
+
+  // Pictures and files of shared boards are stored once on the server, by content key, so a
+  // save only sends the board itself plus anything new.
+  const ASSET_API = "./api/assets";
+
+  /// Which of `keys` (a JSON array) the server doesn't have yet, as a JSON array string.
+  async function serverMissing(keysJson) {
+    const r = await fetch(`${ASSET_API}/missing`, {
+      method: "POST",
+      body: keysJson,
+      headers: { "Content-Type": "application/json" },
+    });
+    if (!r.ok) throw await serverError(r);
+    return await r.text();
+  }
+
+  async function serverPutAsset(key, bytes) {
+    const data = new Uint8Array(bytes); // copy: the wasm memory view may move
+    const r = await fetch(`${ASSET_API}/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: data,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
+    if (!r.ok) throw await serverError(r);
+  }
+
+  /// The bytes stored under each key, in order (the browser caches them: they never change).
+  async function serverGetAssets(keys) {
+    const out = new Array(keys.length);
+    let next = 0;
+    async function worker() {
+      while (next < keys.length) {
+        const i = next++;
+        const r = await fetch(`${ASSET_API}/${encodeURIComponent(keys[i])}`);
+        if (!r.ok) throw await serverError(r);
+        out[i] = new Uint8Array(await r.arrayBuffer());
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    return out;
+  }
+
   window.rifref = {
     setWaker,
     pickFiles,
@@ -409,6 +567,19 @@
     readClipboard,
     copyPng,
     setDocState,
+    decodeImage,
+    linkedBoard,
+    setLinkedBoard,
     drive: { isConfigured, isBuiltIn, setClientId, isSignedIn, list, load, save, signOut },
+    server: {
+      isAvailable: serverIsAvailable,
+      list: serverList,
+      load: serverLoad,
+      rev: serverRev,
+      save: serverSave,
+      missing: serverMissing,
+      putAsset: serverPutAsset,
+      getAssets: serverGetAssets,
+    },
   };
 })();
